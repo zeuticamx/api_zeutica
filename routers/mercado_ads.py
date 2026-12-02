@@ -153,7 +153,7 @@ class ReglasIn(BaseModel):
 
 
 @router.put("/mercado-ads/reglas")
-async def guardar_reglas(datos: ReglasIn, usuario: str = Depends(requerir_gerencia)):
+async def guardar_reglas(datos: ReglasIn, usuario: str = Depends(usuario_autenticado)):
     """Guarda las reglas. `version` debe ser la que se leyó: si otra persona guardó antes, 409."""
     try:
         reglas = zl.validar_reglas(datos.model_dump())
@@ -188,7 +188,7 @@ class MotorIn(BaseModel):
 
 
 @router.put("/mercado-ads/motor")
-async def cambiar_motor(datos: MotorIn, usuario: str = Depends(requerir_gerencia)):
+async def cambiar_motor(datos: MotorIn, usuario: str = Depends(usuario_autenticado)):
     """Pone el motor en «activo» o en «pausa» (en pausa no corre el piloto ni se aplica nada en MeLi)."""
     conn = get_db_connection()
     cursor = conn.cursor()
@@ -216,7 +216,7 @@ class AplicarIn(BaseModel):
 
 
 @router.post("/mercado-ads/acciones/aplicar")
-async def aplicar_accion(datos: AplicarIn, usuario: str = Depends(requerir_gerencia)):
+async def aplicar_accion(datos: AplicarIn, usuario: str = Depends(usuario_autenticado)):
     """Aplica en MeLi la recomendación vigente de un anuncio (pausar o activar).
 
     Antes de tocar nada vuelve a consultar el anuncio y a diagnosticarlo: si la recomendación ya no es la
@@ -256,7 +256,7 @@ async def aplicar_accion(datos: AplicarIn, usuario: str = Depends(requerir_geren
 
 
 @router.post("/mercado-ads/evaluar")
-async def evaluar_ahora(usuario: str = Depends(requerir_gerencia)):
+async def evaluar_ahora(usuario: str = Depends(usuario_autenticado)):
     """Corre la evaluación del motor ya (la misma del job diario). Con el piloto encendido pausa de verdad."""
     from jobs import _ejecucion, zentor_piloto
     if _leer_reglas_o_500()["estado_motor"] == zl.MOTOR_PAUSA:

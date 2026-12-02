@@ -163,8 +163,14 @@ class FakeCursor:
         self.rowcount = 0
         if s.startswith("SELECT habilitado, dry_run, hora, version"):
             self._res = [dict(d.cfg)]
-        elif s.startswith("SELECT hora FROM meli_stock_config"):
-            self._res = [{"hora": d.cfg["hora"]}]
+        elif s.startswith("SELECT hora, pct_stock"):
+            self._res = [dict(d.cfg)]
+        elif s.startswith("INSERT INTO meli_stock_reglas_auditoria"):
+            usuario, fecha, campo, ant, nuevo, ver = params
+            d.auditoria.append({"id": len(d.auditoria) + 1, "usuario": usuario, "fecha": fecha, "campo": campo,
+                                "valor_anterior": ant, "valor_nuevo": nuevo, "version_config": ver})
+        elif s.startswith("SELECT id, usuario, fecha, campo"):
+            self._res = list(reversed(d.auditoria))[:params[0]]
         elif s.startswith("SELECT i.id_meli"):
             self._res = [{"id_meli": i, "nota": n, "creado_por": "x", "creado_en": None, "sku": d.skus.get(i)}
                          for i, n in sorted(d.ignorados.items())]
@@ -187,9 +193,10 @@ class FakeCursor:
             self.rowcount = 1 if params[0] in d.mults else 0
             d.mults.pop(params[0], None)
         elif s.startswith("UPDATE meli_stock_config"):
-            hab, dry, hora, usuario, version = params
+            hab, dry, hora, ps, pt, um, mn, usuario, version = params
             if version == d.cfg["version"]:
-                d.cfg.update(habilitado=hab, dry_run=dry, hora=hora, version=version + 1, actualizado_por=usuario)
+                d.cfg.update(habilitado=hab, dry_run=dry, hora=hora, pct_stock=ps, pct_tap=pt, umbral_cambio=um,
+                             minimo_publicar=mn, version=version + 1, actualizado_por=usuario)
                 self.rowcount = 1
 
     def fetchone(self):
@@ -206,7 +213,9 @@ class FakeDB:
     def __init__(self):
         self.ejecutadas = []
         self.cfg = {"habilitado": 1, "dry_run": 0, "hora": "20:00", "version": 1,
-                    "actualizado_por": None, "actualizado_en": None}
+                    "actualizado_por": None, "actualizado_en": None,
+                    "pct_stock": 15, "pct_tap": 8, "umbral_cambio": 50, "minimo_publicar": 2}
+        self.auditoria = []
         self.ignorados = {"MLM1111111": "nota"}
         self.mults = {"MLM2222222": 5}
         self.skus = {"MLM2222222": "ABC"}
@@ -318,6 +327,76 @@ def test_guardar_config_con_version_vieja_da_409(db):
 def test_guardar_config_hora_invalida_da_422(db):
     r = _cliente().put("/meli-stock/config", json={"habilitado": True, "dry_run": False, "hora": "25:00", "version": 1})
     assert r.status_code == 422
+
+
+# ---------- Reglas de publicación (porcentajes) ----------
+
+def _put(c, version=1, **extra):
+    cuerpo = {"habilitado": True, "dry_run": False, "hora": "20:00", "version": version}
+    cuerpo.update(extra)
+    return c.put("/meli-stock/config", json=cuerpo)
+
+
+def test_get_config_trae_las_reglas_y_sus_defaults(db):
+    body = _cliente().get("/meli-stock/config").json()
+    assert body["reglas"] == {"pct_stock": 15, "pct_tap": 8, "umbral_cambio": 50, "minimo_publicar": 2}
+    assert body["reglas_defecto"] == body["reglas"]
+
+
+def test_guardar_reglas_las_persiste_audita_y_registra(db):
+    r = _put(_cliente("ana"), pct_stock=20, pct_tap=10)
+    assert r.status_code == 200
+    assert r.json()["reglas"] == {"pct_stock": 20, "pct_tap": 10, "umbral_cambio": 50, "minimo_publicar": 2}
+    assert [(a["campo"], a["valor_anterior"], a["valor_nuevo"], a["usuario"], a["version_config"])
+            for a in db.auditoria] == [("pct_stock", 15, 20, "ana", 2), ("pct_tap", 8, 10, "ana", 2)]
+    assert "% del stock 15→20" in db.bitacora[-1][1]
+
+
+def test_un_put_sin_reglas_no_las_pisa_ni_audita(db):
+    db.cfg["pct_stock"] = 30
+    r = _put(_cliente())  # panel viejo: no manda las reglas
+    assert r.status_code == 200 and db.cfg["pct_stock"] == 30 and db.auditoria == []
+
+
+def test_reglas_iguales_no_generan_auditoria(db):
+    assert _put(_cliente(), pct_stock=15, umbral_cambio=50).status_code == 200
+    assert db.auditoria == []
+
+
+@pytest.mark.parametrize("campo,valor", [
+    ("pct_stock", 0), ("pct_stock", 101), ("pct_stock", 12.5), ("pct_stock", "x"), ("pct_stock", True),
+    ("pct_tap", -1), ("umbral_cambio", 0), ("umbral_cambio", 150), ("minimo_publicar", -1),
+    ("minimo_publicar", 101), ("minimo_publicar", 1.5)])
+def test_reglas_invalidas_dan_422_y_no_guardan(db, campo, valor):
+    r = _put(_cliente(), **{campo: valor})
+    assert r.status_code == 422 and db.cfg["version"] == 1 and db.auditoria == []
+
+
+def test_reglas_con_version_vieja_da_409_sin_auditar(db):
+    r = _put(_cliente(), version=0, pct_stock=20)
+    assert r.status_code == 409 and db.cfg["pct_stock"] == 15 and db.auditoria == []
+
+
+def test_minimo_cero_es_valido(db):
+    assert _put(_cliente(), minimo_publicar=0).status_code == 200 and db.cfg["minimo_publicar"] == 0
+
+
+def test_la_auditoria_solo_la_ve_gerencia(db, monkeypatch):
+    monkeypatch.setenv("USUARIOS_GERENCIA", "jefa")
+    _put(_cliente("ana"), pct_stock=20)
+    r = _cliente("jefa").get("/meli-stock/reglas/auditoria")
+    assert r.status_code == 200
+    fila = r.json()["datos"][0]
+    assert fila["usuario"] == "ana" and fila["campo"] == "pct_stock" and fila["etiqueta"] == "% del stock"
+    assert (fila["valor_anterior"], fila["valor_nuevo"]) == (15, 20)
+    assert _cliente("ana").get("/meli-stock/reglas/auditoria").status_code == 403  # ni siquiera quien cambió
+
+
+def test_la_auditoria_niega_a_developer(db, monkeypatch):
+    monkeypatch.setenv("USUARIOS_GERENCIA", "jefa")
+    from servicios import permisos
+    monkeypatch.setattr(permisos, "nivel_usuario", lambda u: "developer")
+    assert _cliente("dev").get("/meli-stock/reglas/auditoria").status_code == 403
 
 
 def test_cambiar_la_hora_reprograma_el_scheduler(db, monkeypatch):

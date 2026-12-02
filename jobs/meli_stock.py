@@ -4,12 +4,12 @@
 # Ignorados, multiplicadores, interruptor, dry-run y hora viven en BD y se editan en la
 # página «Stock MeLi» (routers/meli_stock_config.py); las constantes SEMILLA_* solo siembran.
 #
-# Reglas (idénticas a n8n): multiplicador por publicación, 15% del stock
+# Reglas (idénticas a n8n por defecto): multiplicador por publicación, 15% del stock
 # (8% TAP*), mínimo 2 si hay paquetes, y solo PUT si cambio >50%,
-# reabastecimiento (0→x) o agotado (x→0). Con variantes de color solo se
-# toca la variante identificada sin ambigüedad.
+# reabastecimiento (0→x) o agotado (x→0). Los cuatro números (15, 8, 50, 2) viven en
+# meli_stock_config y se editan en la página «Stock MeLi» (REGLAS_DEFECTO son solo los
+# valores iniciales). Con variantes de color solo se toca la variante identificada sin ambigüedad.
 import asyncio
-import math
 import os
 import re
 from datetime import datetime
@@ -93,26 +93,83 @@ def encontrar_variante_color(variantes: list, sku_db: str):
     return candidatas[0] if len(candidatas) == 1 else None
 
 
-def calcular_nuevo_stock(sku_db: str, tipo_pub: str, stock_bodega: int, mult: int) -> tuple:
+# Reglas de publicación editables desde la página «Stock MeLi» (columnas de meli_stock_config).
+# Los defaults son los valores que antes estaban fijos en el código.
+PCT_STOCK_DEFECTO = 15      # % de los paquetes en bodega que se publica
+PCT_TAP_DEFECTO = 8         # % para SKU TAP* con tipo de publicación que empieza con dígito
+UMBRAL_CAMBIO_DEFECTO = 50  # solo se hace PUT si el cambio supera este % (o reabastece / agota)
+MINIMO_DEFECTO = 2          # piezas mínimas a publicar si hay paquetes pero el % da 0
+PCT_MIN, PCT_MAX = 1, 100
+MINIMO_MIN, MINIMO_MAX = 0, 100
+REGLAS_DEFECTO = {"pct_stock": PCT_STOCK_DEFECTO, "pct_tap": PCT_TAP_DEFECTO,
+                  "umbral_cambio": UMBRAL_CAMBIO_DEFECTO, "minimo_publicar": MINIMO_DEFECTO}
+ETIQUETAS_REGLAS = {"pct_stock": "% del stock", "pct_tap": "% TAP",
+                    "umbral_cambio": "umbral de cambio", "minimo_publicar": "mínimo a publicar"}
+
+
+def _entero_en_rango(valor, minimo: int, maximo: int, mensaje: str) -> int:
+    if isinstance(valor, bool) or (isinstance(valor, float) and not valor.is_integer()):
+        raise ValueError(mensaje)
+    try:
+        n = int(valor) if isinstance(valor, (int, float)) else int(str(valor).strip())
+    except (TypeError, ValueError):
+        raise ValueError(mensaje)
+    if not minimo <= n <= maximo:
+        raise ValueError(mensaje)
+    return n
+
+
+def validar_porcentaje(valor, nombre: str = "El porcentaje") -> int:
+    """Entero de 1 a 100 (sin decimales)."""
+    return _entero_en_rango(valor, PCT_MIN, PCT_MAX, f"{nombre} debe ser un entero entre {PCT_MIN} y {PCT_MAX}")
+
+
+def validar_minimo(valor) -> int:
+    """Entero de 0 a 100. 0 = no forzar mínimo (un % que da 0 publica 0, o sea agota la publicación)."""
+    return _entero_en_rango(valor, MINIMO_MIN, MINIMO_MAX,
+                            f"El mínimo a publicar debe ser un entero entre {MINIMO_MIN} y {MINIMO_MAX}")
+
+
+def validar_reglas(datos: dict) -> dict:
+    """Valida solo las llaves presentes (None = no viene). ValueError con el motivo si alguna es inválida."""
+    out = {}
+    if datos.get("pct_stock") is not None:
+        out["pct_stock"] = validar_porcentaje(datos["pct_stock"], "El porcentaje del stock")
+    if datos.get("pct_tap") is not None:
+        out["pct_tap"] = validar_porcentaje(datos["pct_tap"], "El porcentaje TAP")
+    if datos.get("umbral_cambio") is not None:
+        out["umbral_cambio"] = validar_porcentaje(datos["umbral_cambio"], "El umbral de cambio")
+    if datos.get("minimo_publicar") is not None:
+        out["minimo_publicar"] = validar_minimo(datos["minimo_publicar"])
+    return out
+
+
+def _reglas(reglas) -> dict:
+    return {**REGLAS_DEFECTO, **(reglas or {})}
+
+
+def calcular_nuevo_stock(sku_db: str, tipo_pub: str, stock_bodega: int, mult: int, reglas=None) -> tuple:
+    r = _reglas(reglas)
     paquetes = (int(stock_bodega) // mult) if mult else 0
-    tasa = 0.08 if (str(sku_db).startswith("TAP") and str(tipo_pub or "")[:1].isdigit()) else 0.15
-    nuevo = math.floor(paquetes * tasa)
+    es_tap = str(sku_db).startswith("TAP") and str(tipo_pub or "")[:1].isdigit()
+    pct = r["pct_tap"] if es_tap else r["pct_stock"]
+    nuevo = (paquetes * pct) // 100  # aritmética entera: sin errores de coma flotante
     if nuevo < 0:
         nuevo = 0
     if paquetes > 0 and nuevo == 0:
-        nuevo = 2
+        nuevo = r["minimo_publicar"]
     return nuevo, paquetes
 
 
-def debe_actualizar(nuevo: int, actual: int) -> tuple:
+def debe_actualizar(nuevo: int, actual: int, umbral: int = UMBRAL_CAMBIO_DEFECTO) -> tuple:
     dif = abs(nuevo - actual)
     pct = (dif / actual * 100) if actual > 0 else 0.0
-    mayor50 = actual > 0 and pct > 50
+    mayor_umbral = actual > 0 and dif * 100 > umbral * actual
     reabastecimiento = actual == 0 and nuevo > 0
     agotado = nuevo == 0 and actual > 0
-    if not (mayor50 or reabastecimiento or agotado):
+    if not (mayor_umbral or reabastecimiento or agotado):
         return False, "", pct
-    motivo = "Agotado" if agotado else ("Reabastecimiento" if reabastecimiento else "Cambio > 50%")
+    motivo = "Agotado" if agotado else ("Reabastecimiento" if reabastecimiento else f"Cambio > {umbral}%")
     return True, motivo, pct
 
 
@@ -150,13 +207,16 @@ def validar_hora(valor) -> str:
     return hora
 
 
-def decidir_actualizaciones(detalles: list, db_map: dict, ignorar=frozenset(), multiplicadores=None) -> tuple:
+def decidir_actualizaciones(detalles: list, db_map: dict, ignorar=frozenset(), multiplicadores=None,
+                            reglas=None) -> tuple:
     """(para_actualizar, sin_match) desde detalles MeLi + mapa id_meli->fila DB.
 
-    `ignorar` (ids que no se tocan) y `multiplicadores` (id -> paquetes por pieza; sin entrada = 1)
-    vienen de la configuración en BD (`cargar_config`). Si un id está en ambas, gana el ignorado.
+    `ignorar` (ids que no se tocan), `multiplicadores` (id -> paquetes por pieza; sin entrada = 1) y
+    `reglas` (porcentajes; sin ellas, los defaults) vienen de la configuración en BD (`cargar_config`).
+    Si un id está en ambas listas, gana el ignorado.
     """
     multiplicadores = multiplicadores or {}
+    reglas = _reglas(reglas)
     para_actualizar, sin_match = [], []
     for det in detalles:
         item_id = str(det.get("id") or "").strip()
@@ -187,8 +247,8 @@ def decidir_actualizaciones(detalles: list, db_map: dict, ignorar=frozenset(), m
             actual = int(det.get("available_quantity") or 0)
             variation_id = None
         mult = multiplicadores.get(item_id, 1)
-        nuevo, paquetes = calcular_nuevo_stock(sku_db, tipo_pub, stock_bodega, mult)
-        ok, motivo, pct = debe_actualizar(nuevo, actual)
+        nuevo, paquetes = calcular_nuevo_stock(sku_db, tipo_pub, stock_bodega, mult, reglas)
+        ok, motivo, pct = debe_actualizar(nuevo, actual, reglas["umbral_cambio"])
         if ok:
             para_actualizar.append({
                 "item_id": item_id, "variation_id": variation_id, "sku": sku_db, "titulo": titulo,
@@ -209,11 +269,19 @@ def extraer_codigo_error(resp_json, status: int) -> str:
     return f"HTTP_{status}"
 
 
-def build_resumen(exitosos: list, errores: dict, sin_match: list) -> list:
+def texto_reglas(reglas) -> str:
+    r = _reglas(reglas)
+    return (f"{r['pct_stock']} % del stock (TAP {r['pct_tap']} %), cambio > {r['umbral_cambio']} %, "
+            f"mínimo {r['minimo_publicar']}")
+
+
+def build_resumen(exitosos: list, errores: dict, sin_match: list, reglas=None) -> list:
     import html
     esc = lambda s: html.escape(str(s or ""), quote=False)
     total_err = sum(errores.values())
     out = ["📊 <b>Stock MeLi</b>"]
+    if reglas is not None:
+        out.append(f"⚙️ Reglas: {texto_reglas(reglas)}")
     if exitosos:
         out.append(f"\n✅ <b>Actualizados ({len(exitosos)}):</b>")
         lista = [f"🔹 <code>{esc(e['item_id'])}</code> · {esc(e['sku'])} · "
@@ -325,6 +393,24 @@ def crear_tablas_config():
                    actualizado_por VARCHAR(100) NULL,
                    actualizado_en TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
                ) ENGINE=InnoDB""")
+        # Reglas de publicación (porcentajes): columnas nuevas con los valores que antes estaban fijos.
+        # Idempotente; también rellena la fila existente con el DEFAULT.
+        for col, defecto in REGLAS_DEFECTO.items():
+            cursor.execute("SHOW COLUMNS FROM meli_stock_config LIKE %s", (col,))
+            if not cursor.fetchone():
+                cursor.execute(f"ALTER TABLE meli_stock_config ADD COLUMN {col} INT NOT NULL DEFAULT {int(defecto)}")
+        # Auditoría de cambios de las reglas (solo la ve gerencia): una fila por valor modificado.
+        cursor.execute(
+            """CREATE TABLE IF NOT EXISTS meli_stock_reglas_auditoria (
+                   id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+                   usuario VARCHAR(100) NOT NULL,
+                   fecha DATETIME NOT NULL,
+                   campo VARCHAR(30) NOT NULL,
+                   valor_anterior INT NULL,
+                   valor_nuevo INT NOT NULL,
+                   version_config INT NULL,
+                   INDEX idx_reglas_aud_fecha (fecha)
+               ) ENGINE=InnoDB""")
         cursor.execute("SELECT COUNT(*) FROM meli_stock_config")
         primera_vez = (cursor.fetchone() or [0])[0] == 0
         if primera_vez:
@@ -352,7 +438,8 @@ def cargar_config() -> dict:
         conn = get_db_connection()
         cur = conn.cursor(dictionary=True)
         try:
-            cur.execute("SELECT habilitado, dry_run, hora, version FROM meli_stock_config WHERE id = 1")
+            cur.execute("SELECT habilitado, dry_run, hora, version, pct_stock, pct_tap, umbral_cambio, "
+                        "minimo_publicar FROM meli_stock_config WHERE id = 1")
             fila = cur.fetchone()
             if not fila:
                 raise MeliStockConfigError("No existe la fila de configuración de Stock MeLi")
@@ -370,6 +457,7 @@ def cargar_config() -> dict:
         raise MeliStockConfigError(f"No se pudo leer la configuración de Stock MeLi: {err}") from err
     return {"habilitado": bool(fila["habilitado"]), "dry_run": bool(fila["dry_run"]),
             "hora": fila["hora"], "version": int(fila["version"]),
+            "reglas": {k: int(fila[k]) for k in REGLAS_DEFECTO},
             "ignorar": ignorar, "multiplicadores": mults}
 
 
@@ -513,6 +601,8 @@ async def run_job(dry_run: bool | None = None, motivo: str = "manual", telegram:
             return resumen
         dry = cfg["dry_run"] if dry_run is None else dry_run
         resumen["dry_run"] = dry
+        reglas = _reglas(cfg.get("reglas"))
+        resumen["reglas"] = reglas
 
         async def _recolectar():
             async with httpx.AsyncClient(timeout=30.0) as client:
@@ -533,7 +623,7 @@ async def run_job(dry_run: bool | None = None, motivo: str = "manual", telegram:
                 await _esperar(espera)
         db_map = mapa_db([d.get("id") for d in detalles if d.get("id")])
         para_actualizar, sin_match = decidir_actualizaciones(
-            detalles, db_map, cfg["ignorar"], cfg["multiplicadores"])
+            detalles, db_map, cfg["ignorar"], cfg["multiplicadores"], reglas)
         stats = {"revisados": len(detalles), "candidatos": len(para_actualizar),
                  "exitosos": 0, "errores": 0, "sin_match": len(sin_match),
                  "reintentos": 0, "dry_run": dry}
@@ -560,7 +650,7 @@ async def run_job(dry_run: bool | None = None, motivo: str = "manual", telegram:
                 errores[codigo] = errores.get(codigo, 0) + 1
             stats["exitosos"] = len(exitosos)
             stats["errores"] = len(pendientes)
-            for chunk in build_resumen(exitosos, errores, sin_match):
+            for chunk in build_resumen(exitosos, errores, sin_match, reglas):
                 await avisar(chunk)
             try:
                 mov_reg.registrar_movimiento(

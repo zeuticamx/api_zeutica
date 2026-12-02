@@ -8,13 +8,13 @@ from typing import Any, Optional
 
 import mysql.connector
 from dotenv import load_dotenv
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
 from servicios import mov_reg
 from servicios.errores_db import detalle_error_db
 from jobs import meli_stock
-from servicios.permisos import usuario_autenticado
+from servicios.permisos import es_gerencia, usuario_autenticado
 
 router = APIRouter(tags=["/meli-stock"], responses={404: {"Mensaje": "No encontrado"}})
 
@@ -61,7 +61,8 @@ def _leer_todo(request: Request) -> dict:
     conn = get_db_connection()
     cur = conn.cursor(dictionary=True)
     try:
-        cur.execute("SELECT habilitado, dry_run, hora, version, actualizado_por, actualizado_en "
+        cur.execute("SELECT habilitado, dry_run, hora, version, actualizado_por, actualizado_en, "
+                    "pct_stock, pct_tap, umbral_cambio, minimo_publicar "
                     "FROM meli_stock_config WHERE id = 1")
         cfg = cur.fetchone()
         cur.execute("SELECT i.id_meli, i.nota, i.creado_por, i.creado_en, p.sku "
@@ -90,6 +91,8 @@ def _leer_todo(request: Request) -> dict:
         "version": int(cfg["version"]),
         "actualizado_por": cfg.get("actualizado_por"),
         "actualizado_en": _iso(cfg.get("actualizado_en")),
+        "reglas": {k: int(cfg[k]) for k in meli_stock.REGLAS_DEFECTO},
+        "reglas_defecto": dict(meli_stock.REGLAS_DEFECTO),
         "ignorados": lista_ign,
         "multiplicadores": lista_mul,
         # Ignorado gana sobre multiplicador: estos multiplicadores no se usan mientras sigan ignorados.
@@ -125,24 +128,49 @@ class ConfigIn(BaseModel):
     dry_run: bool
     hora: str = Field(min_length=1, max_length=10)
     version: int = Field(ge=0)
+    # Reglas de publicación (opcionales: un panel viejo que no las manda no las pisa).
+    pct_stock: Optional[Any] = None
+    pct_tap: Optional[Any] = None
+    umbral_cambio: Optional[Any] = None
+    minimo_publicar: Optional[Any] = None
+
+
+def _ahora_mx() -> datetime:
+    return datetime.now(meli_stock.CDMX).replace(tzinfo=None, microsecond=0)
 
 
 @router.put("/meli-stock/config")
 async def guardar_config(datos: ConfigIn, request: Request, usuario: str = Depends(usuario_autenticado)):
-    """Interruptor del job programado, dry-run y hora. `version` = la que se leyó (409 si cambió)."""
+    """Interruptor del job programado, dry-run, hora y reglas de publicación (porcentajes).
+    `version` = la que se leyó (409 si cambió). Cada regla que cambia deja una fila en la auditoría."""
     hora = _a_422(meli_stock.validar_hora, datos.hora)
+    nuevas = _a_422(meli_stock.validar_reglas, {k: getattr(datos, k) for k in meli_stock.REGLAS_DEFECTO})
     conn = get_db_connection()
     cursor = conn.cursor(dictionary=True)
     try:
-        cursor.execute("SELECT hora FROM meli_stock_config WHERE id = 1")
+        cursor.execute("SELECT hora, pct_stock, pct_tap, umbral_cambio, minimo_publicar "
+                       "FROM meli_stock_config WHERE id = 1")
         previa = cursor.fetchone()
+        antes = ({k: int(previa[k]) for k in meli_stock.REGLAS_DEFECTO} if previa
+                 else dict(meli_stock.REGLAS_DEFECTO))
+        reglas = {**antes, **nuevas}
         cursor.execute(
             "UPDATE meli_stock_config SET habilitado = %s, dry_run = %s, hora = %s, "
+            "pct_stock = %s, pct_tap = %s, umbral_cambio = %s, minimo_publicar = %s, "
             "version = version + 1, actualizado_por = %s WHERE id = 1 AND version = %s",
-            (1 if datos.habilitado else 0, 1 if datos.dry_run else 0, hora, usuario, datos.version))
+            (1 if datos.habilitado else 0, 1 if datos.dry_run else 0, hora,
+             reglas["pct_stock"], reglas["pct_tap"], reglas["umbral_cambio"], reglas["minimo_publicar"],
+             usuario, datos.version))
         if cursor.rowcount == 0:
             conn.rollback()
             raise HTTPException(status_code=409, detail="Otra persona cambió la configuración: recarga para ver los valores actuales")
+        cambios = [(k, antes[k], reglas[k]) for k in meli_stock.REGLAS_DEFECTO if antes[k] != reglas[k]]
+        ahora = _ahora_mx()
+        for campo, ant, nuevo in cambios:  # misma transacción que el UPDATE: no hay cambio sin rastro
+            cursor.execute(
+                "INSERT INTO meli_stock_reglas_auditoria "
+                "(usuario, fecha, campo, valor_anterior, valor_nuevo, version_config) VALUES (%s, %s, %s, %s, %s, %s)",
+                (usuario, ahora, campo, ant, nuevo, datos.version + 1))
         conn.commit()
     except mysql.connector.Error as err:
         conn.rollback()
@@ -158,10 +186,41 @@ async def guardar_config(datos: ConfigIn, request: Request, usuario: str = Depen
                 sch.reschedule_job(JOB_ID, trigger=meli_stock.crear_trigger(hora))
             except Exception as err:
                 print(f"Stock MeLi: no se pudo reprogramar a {hora}: {err}")
+    detalle_reglas = "".join(
+        f", {meli_stock.ETIQUETAS_REGLAS[k]} {a}→{n}" for k, a, n in cambios)
     mov_reg.registrar_movimiento(
         usuario, f"Stock MeLi: job {'encendido' if datos.habilitado else 'apagado'}, "
-                 f"dry-run {'sí' if datos.dry_run else 'no'}, hora {hora}", SECCION)
+                 f"dry-run {'sí' if datos.dry_run else 'no'}, hora {hora}{detalle_reglas}", SECCION)
     return _leer_todo(request)
+
+
+def _solo_gerencia(usuario: str = Depends(usuario_autenticado)) -> str:
+    """Estricto: solo usuarios de USUARIOS_GERENCIA (ni siquiera developer, que en otras rutas puede leer)."""
+    if not es_gerencia(usuario):
+        raise HTTPException(status_code=403, detail="Solo gerencia puede ver la auditoría de las reglas")
+    return usuario
+
+
+@router.get("/meli-stock/reglas/auditoria")
+async def auditoria_reglas(limite: int = Query(100, ge=1, le=500), usuario: str = Depends(_solo_gerencia)):
+    """Quién cambió cada porcentaje, cuándo y de qué valor a cuál (las más recientes primero). Solo gerencia."""
+    conn = get_db_connection()
+    cursor = conn.cursor(dictionary=True)
+    try:
+        cursor.execute(
+            "SELECT id, usuario, fecha, campo, valor_anterior, valor_nuevo, version_config "
+            "FROM meli_stock_reglas_auditoria ORDER BY fecha DESC, id DESC LIMIT %s", (limite,))
+        filas = cursor.fetchall()
+    except mysql.connector.Error as err:
+        raise HTTPException(status_code=500, detail=detalle_error_db(err, "Error de base de datos"))
+    finally:
+        cursor.close()
+        conn.close()
+    return {"datos": [{
+        "id": f["id"], "usuario": f["usuario"], "fecha": _iso(f.get("fecha")), "campo": f["campo"],
+        "etiqueta": meli_stock.ETIQUETAS_REGLAS.get(f["campo"], f["campo"]),
+        "valor_anterior": f.get("valor_anterior"), "valor_nuevo": f["valor_nuevo"],
+        "version_config": f.get("version_config")} for f in filas]}
 
 
 class IgnoradoIn(BaseModel):
