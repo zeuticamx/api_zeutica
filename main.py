@@ -158,6 +158,15 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         print(f"❌ No se pudieron asegurar las columnas de borrado lógico de productos: {e}")
 
+    # Tarjeta «Oficina» de ubicaciones: cantidad con signo (acepta negativos) y una tarjeta por SKU.
+    # Va después de asegurar_columnas_eliminado (filtra productos.eliminado).
+    try:
+        from servicios import ubicacion_oficina
+        r = ubicacion_oficina.asegurar_tarjetas_oficina()
+        print(f"✅ Tarjetas Oficina: {r['creadas']} creada(s)" + (", cantidad pasó a con signo" if r["signo_cambiado"] else ""))
+    except Exception as e:
+        print(f"❌ No se pudieron asegurar las tarjetas Oficina: {e}")
+
     # Cancelación de cotizaciones (cancelada, fecha_cancelada, cancelada_por, motivo_cancelacion).
     try:
         from servicios import cotizacion_cancelacion
@@ -325,6 +334,17 @@ async def lifespan(app: FastAPI):
                     print(f"⏰ Job Zentor (Mercado Ads) programado a las {zh} America/Mexico_City.")
             except Exception as e:
                 print(f"❌ No se pudo programar el job Zentor: {e}")
+            try:
+                from jobs import oficina_negativos
+                if os.getenv("OFICINA_NEG_JOB_ENABLED", "1") == "1":
+                    oh = os.getenv("OFICINA_NEG_JOB_HORA", "09:30")
+                    # Diario; zona CDMX dentro de crear_trigger. Sin negativas no avisa.
+                    scheduler.add_job(_ejecucion.ejecutar, oficina_negativos.crear_trigger(oh),
+                                      kwargs={"modulo": oficina_negativos, "motivo": "scheduler"}, id="oficina_negativos", replace_existing=True,
+                                      misfire_grace_time=600, coalesce=True, max_instances=1)
+                    print(f"⏰ Job recordatorio Oficina negativa programado a las {oh} America/Mexico_City.")
+            except Exception as e:
+                print(f"❌ No se pudo programar el job de Oficina negativa: {e}")
             # Verificación visible en logs: próxima corrida de cada job en hora CDMX.
             try:
                 for jb in scheduler.get_jobs():

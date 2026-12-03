@@ -59,6 +59,15 @@ class FakeCursor:
             self.rowcount = 1
         elif q.startswith("UPDATE ventasRegistro SET facturada"):
             self.rowcount = sum(1 for v in self.db.registradas if v["id_ventas"] == params[2])
+        elif q.startswith("SELECT id, warehouse_id, cantidad FROM stock_ubicacion"):
+            self._resultado = [dict(t) for t in self.db.tarjetas if t["sku"] == params[0]]
+        elif q.startswith("UPDATE stock_ubicacion SET cantidad"):
+            for t in self.db.tarjetas:
+                if t["id"] == params[1]:
+                    t["cantidad"] = params[0]
+        elif q.startswith("INSERT INTO stock_ubicacion"):
+            self.db.tarjetas.append({"id": len(self.db.tarjetas) + 100, "sku": params[0],
+                                     "warehouse_id": params[1], "cantidad": params[2]})
         elif q.startswith("UPDATE productos SET stock_bodega"):
             cantidad, sku, _ = params
             if self.db.stock.get(sku, 0) >= cantidad and not self.db.update_falla:
@@ -82,6 +91,7 @@ class FakeDB:
         self.cotizaciones = {}    # codigo_cotizacion -> relacion_factura
         self.canceladas = set()   # codigos de cotizaciones canceladas
         self.stock = {}
+        self.tarjetas = []        # filas de stock_ubicacion: {id, sku, warehouse_id, cantidad}
         self.ejecutados = []
         self.commits = 0
         self.rollbacks = 0
@@ -388,7 +398,7 @@ def test_producto_venta_registra_y_descuenta(client, db):
     assert r.json()["nuevo_stock"] == 7
     assert db.stock == {"A-001": 7}
     assert db.commits == 1
-    (query, _), = db.consultas("INSERT")
+    (query, _), = db.consultas("INSERT INTO ventasRegistro")
     assert "IGNORE" not in query
 
 
@@ -433,6 +443,7 @@ def test_reportes_incluye_canceladas_con_marca(client, db):
 def test_producto_venta_persiste_aviso_en_tabla(client, db, monkeypatch):
     from servicios import notificaciones_service
     db.stock = {"A-001": 10}
+    db.tarjetas = [{"id": 1, "sku": "A-001", "warehouse_id": "Oficina", "cantidad": 10}]  # sin cruce a negativo
     r = client.post("/producto/venta", json=venta_simple())
     assert r.status_code == 200, r.text
     notificaciones_service.crear_y_notificar_todos.assert_awaited_once()
@@ -443,6 +454,8 @@ def test_producto_venta_persiste_aviso_en_tabla(client, db, monkeypatch):
 def test_venta_completa_persiste_un_solo_aviso(client, db):
     from servicios import notificaciones_service
     db.stock = {"A-001": 10, "B-002": 5}
+    db.tarjetas = [{"id": 1, "sku": "A-001", "warehouse_id": "Oficina", "cantidad": 10},
+                   {"id": 2, "sku": "B-002", "warehouse_id": "Oficina", "cantidad": 10}]  # sin cruce a negativo
     r = client.post("/ventas/registrar", json=venta_completa())
     assert r.status_code == 200, r.text
     assert notificaciones_service.crear_y_notificar_todos.await_count == 1
@@ -533,3 +546,61 @@ def test_marcar_facturada_venta_inexistente_devuelve_404(client, db):
     r = client.patch("/ventas/99/facturada", json={"facturada": True})
     assert r.status_code == 404
     assert db.consultas("UPDATE") == []
+
+
+# ---------- Descuento de la tarjeta «Oficina» de ubicaciones ----------
+
+def test_producto_venta_descuenta_oficina_y_avisa_al_cruzar_a_negativo(client, db, monkeypatch):
+    from servicios import ubicacion_oficina
+    procesar = AsyncMock()
+    monkeypatch.setattr(ubicacion_oficina, "procesar_cambios", procesar)
+    db.stock = {"A-001": 10}
+    db.tarjetas = [{"id": 1, "sku": "A-001", "warehouse_id": "0ficina", "cantidad": 1}]
+    r = client.post("/producto/venta", json=venta_simple())
+    assert r.status_code == 200, r.text
+    assert db.stock == {"A-001": 7}                      # la regla de stock_bodega no cambió
+    assert db.tarjetas[0]["cantidad"] == -2              # 1 - 3: solo la tarjeta puede quedar negativa
+    (cambios, usuario), _ = procesar.await_args
+    assert cambios[0]["anterior"] == 1 and cambios[0]["nuevo"] == -2
+
+
+def test_producto_venta_crea_la_tarjeta_oficina_si_falta(client, db):
+    db.stock = {"A-001": 10}
+    r = client.post("/producto/venta", json=venta_simple())
+    assert r.status_code == 200, r.text
+    assert db.tarjetas == [{"id": 100, "sku": "A-001", "warehouse_id": "Oficina", "cantidad": -3}]
+
+
+def test_producto_venta_sin_stock_suficiente_no_toca_oficina(client, db):
+    db.stock = {"A-001": 1}
+    db.tarjetas = [{"id": 1, "sku": "A-001", "warehouse_id": "Oficina", "cantidad": 5}]
+    r = client.post("/producto/venta", json=venta_simple())
+    assert r.status_code == 400
+    assert db.tarjetas[0]["cantidad"] == 5
+
+
+def test_producto_venta_un_fallo_en_oficina_no_rompe_la_venta(client, db):
+    db.stock = {"A-001": 10}
+    db.error_en, db.error = "UPDATE stock_ubicacion", error_mysql(1205)
+    db.tarjetas = [{"id": 1, "sku": "A-001", "warehouse_id": "Oficina", "cantidad": 5}]
+    r = client.post("/producto/venta", json=venta_simple())
+    assert r.status_code == 200, r.text
+    assert db.stock == {"A-001": 7} and db.commits == 1
+
+
+def test_ventas_registrar_descuenta_oficina_por_partida(client, db):
+    db.stock = {"A-001": 5, "B-002": 5}
+    db.tarjetas = [{"id": 1, "sku": "B-002", "warehouse_id": "OFICINA", "cantidad": 10}]
+    r = client.post("/ventas/registrar", json=venta_completa())
+    assert r.status_code == 200, r.text
+    por_sku = {t["sku"]: t["cantidad"] for t in db.tarjetas}
+    assert por_sku["B-002"] == 8      # 10 - 2
+    assert por_sku["A-001"] == -1     # tarjeta creada: 0 - 1
+
+
+def test_ventas_registrar_rechazada_por_stock_no_toca_oficina(client, db):
+    db.stock = {"A-001": 5, "B-002": 0}
+    db.tarjetas = [{"id": 1, "sku": "A-001", "warehouse_id": "Oficina", "cantidad": 5}]
+    r = client.post("/ventas/registrar", json=venta_completa())
+    assert r.status_code == 400
+    assert db.tarjetas[0]["cantidad"] == 5

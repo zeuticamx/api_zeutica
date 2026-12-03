@@ -1,5 +1,5 @@
 import mysql.connector, os, html, asyncio
-from servicios import mov_reg
+from servicios import mov_reg, ubicacion_oficina
 from datetime import date, timedelta
 from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException
@@ -201,6 +201,7 @@ async def registrar_venta(venta: VentaSchema):
 
     connection = get_db_connection()
     stock_anterior = None
+    cambio_oficina = None
     total_operacion = venta.precio * venta.stock_bodega
     saldo_inicial = total_operacion if venta.condicion_pago == "CREDITO" else 0.00
     try:
@@ -256,6 +257,10 @@ async def registrar_venta(venta: VentaSchema):
                 connection.rollback()
                 raise HTTPException(status_code=409, detail="Stock insuficiente al confirmar la venta, intente nuevamente")
 
+            # C2. Descontar la tarjeta «Oficina» de ubicaciones (puede quedar en negativo; nunca
+            # rompe la venta: ver servicios/ubicacion_oficina.py). La fila de productos ya está bloqueada.
+            cambio_oficina = ubicacion_oficina.descontar_oficina(cursor, venta.sku, venta.stock_bodega)
+
             # D. Confirmar cambios
             connection.commit()
 
@@ -284,6 +289,8 @@ async def registrar_venta(venta: VentaSchema):
         )
     except mysql.connector.Error as err:
         print(f"Venta {venta.id_venta} registrada, pero falló la bitácora: {err}")
+
+    await ubicacion_oficina.procesar_cambios([cambio_oficina], venta.usuario)
 
     try:
         from servicios import notificaciones_service
@@ -370,6 +377,7 @@ async def registrar_venta_completa(venta: VentaCompletaSchema):
     # productos no se bloqueen mutuamente (deadlock).
     items_por_sku = sorted(venta.items, key=lambda i: i.sku)
     stock_previo = {}
+    cambios_oficina = []
     folio, factura = None, None
 
     connection = get_db_connection()
@@ -430,6 +438,8 @@ async def registrar_venta_completa(venta: VentaCompletaSchema):
                         status_code=409,
                         detail=f"Stock insuficiente al confirmar '{item.sku}', intente nuevamente",
                     )
+                # Descontar la tarjeta «Oficina» (puede quedar en negativo; nunca rompe la venta).
+                cambios_oficina.append(ubicacion_oficina.descontar_oficina(cursor, item.sku, item.cantidad))
 
             connection.commit()
 
@@ -455,6 +465,8 @@ async def registrar_venta_completa(venta: VentaCompletaSchema):
             mov_reg.registrar_movimiento(venta.usuario, f"Registró venta '{venta.id_venta}' SKU '{item.sku}' cantidad {item.cantidad} (stock_bodega {anterior}->{nuevo})", "Ventas")
         except mysql.connector.Error as err:
             print(f"Venta {venta.id_venta} registrada, pero falló la bitácora de '{item.sku}': {err}")
+
+    await ubicacion_oficina.procesar_cambios(cambios_oficina, venta.usuario)
 
     try:
         from servicios import notificaciones_service

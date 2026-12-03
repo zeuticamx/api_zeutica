@@ -382,8 +382,12 @@ def cargar_contexto() -> tuple:
         conn.close()
 
 
-def aplicar_ventas(lineas: list, dry_run: bool) -> dict:
-    """INSERT + resta (solo no-Full, con guard) + potenciales. Una transacción."""
+def aplicar_ventas(lineas: list, dry_run: bool, cambios_oficina: list | None = None) -> dict:
+    """INSERT + resta (solo no-Full, con guard) + potenciales. Una transacción.
+
+    Cada descuento de stock_bodega descuenta también la tarjeta «Oficina» de ubicaciones; los
+    movimientos se agregan a `cambios_oficina` para que el llamador avise tras el commit."""
+    from servicios import ubicacion_oficina
     stats = {"nuevas": 0, "descontadas": 0, "sin_stock": 0, "potenciales": 0, "dry_run": dry_run}
     if dry_run:
         stats["nuevas"] = sum(1 for l in lineas if l.get("es_nueva"))
@@ -413,6 +417,9 @@ def aplicar_ventas(lineas: list, dry_run: bool) -> dict:
                     (l["id_venta"], l.get("sku_mod")))
                 if cur.rowcount:
                     stats["descontadas"] += 1
+                    if cambios_oficina is not None:
+                        cambios_oficina.append(ubicacion_oficina.descontar_oficina(
+                            cur, l.get("sku_mod"), l.get("cantidad_final")))
                 else:
                     cur.execute("SELECT COALESCE(stock_bodega, 0) FROM productos WHERE sku = %s", (l.get("sku_mod"),))
                     f = cur.fetchone()
@@ -483,13 +490,15 @@ async def _tg(texto: str, chat_id: str | None = None):
 
 # ---------- Orquestador ----------
 
-def procesar_cancelacion(order_id: str, motivo: str = "webhook") -> dict:
+def procesar_cancelacion(order_id: str, motivo: str = "webhook", cambios_oficina: list | None = None) -> dict:
     """Regresa a bodega lo descontado de una orden MeLi cancelada (una sola vez).
+
+    También repone la tarjeta «Oficina» (movimientos en `cambios_oficina`, si se pasa).
 
     Solo toca filas con inventario_descontado=1, así que es idempotente ante
     reintentos del webhook. Devuelve piezas regresadas.
     """
-    from servicios import mov_reg
+    from servicios import mov_reg, ubicacion_oficina
     oid = str(order_id)
     conn = get_db_connection()
     cur = conn.cursor(dictionary=True)
@@ -506,13 +515,18 @@ def procesar_cancelacion(order_id: str, motivo: str = "webhook") -> dict:
                WHERE v.id_ventas = %s AND v.plataforma = 'MERCADOLIBRE' AND v.inventario_descontado = 1""",
             (oid,))
         piezas = sum(int(f.get("cantidad") or 0) for f in filas)
+        regresadas = cur.rowcount
+        for f in filas:
+            cambio = ubicacion_oficina.reponer_oficina(cur, f.get("sku"), f.get("cantidad"))
+            if cambios_oficina is not None:
+                cambios_oficina.append(cambio)
         conn.commit()
         try:
             mov_reg.registrar_movimiento(
                 "job-meli", f"Cancelación MeLi {oid} ({motivo}): stock regresado +{piezas}", "Ventas")
         except Exception as err:
             print(f"Cancelación {oid}: falló bitácora: {err}")
-        return {"order_id": oid, "regresadas": cur.rowcount, "piezas": piezas}
+        return {"order_id": oid, "regresadas": regresadas, "piezas": piezas}
     except Exception:
         try:
             conn.rollback()
@@ -559,8 +573,12 @@ async def run_job(dry_run: bool | None = None, motivo: str = "manual", telegram:
                 envios = await detalle_envios(client, token2, [l["shipping_id"] for l in base if l.get("shipping_id")])
                 costos, registro = await asyncio.to_thread(cargar_contexto)
                 lineas = enriquecer_lineas(base, costos, envios, registro)
-                stats = await asyncio.to_thread(aplicar_ventas, lineas, dry)
+                cambios_oficina: list = []
+                stats = await asyncio.to_thread(aplicar_ventas, lineas, dry, cambios_oficina)
                 pagos = await pagos_mp(client, token2, [l["payment_id"] for l in lineas if l.get("payment_id")])
+            if not dry:
+                from servicios import ubicacion_oficina
+                await ubicacion_oficina.procesar_cambios(cambios_oficina, "job-meli", "venta MeLi")
             margenes = calcular_margenes(lineas, pagos)
             net_ok, net_err = (0, 0) if dry else await asyncio.to_thread(aplicar_netos, margenes)
             if net_err:

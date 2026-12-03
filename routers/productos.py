@@ -830,7 +830,7 @@ MULTIPLOS_UBICACIONES_POR_SKU = {
 
 def multiplo_ubicacion(sku, warehouse_id) -> int:
     """Mismo criterio que obtenerMultiplo() del panel: Oficina siempre x1."""
-    if str(warehouse_id or "").strip().lower() == "oficina":
+    if es_oficina(warehouse_id):
         return 1
     return MULTIPLOS_UBICACIONES_POR_SKU.get(str(sku or "").strip().upper(), MULTIPLO_UBICACIONES_DEFAULT)
 
@@ -840,8 +840,8 @@ def multiplo_bulto(sku) -> int:
     return MULTIPLOS_UBICACIONES_POR_SKU.get(str(sku or "").strip().upper(), MULTIPLO_UBICACIONES_DEFAULT)
 
 
-def es_oficina(warehouse_id) -> bool:
-    return str(warehouse_id or "").strip().lower() == "oficina"
+# Reconocimiento tolerante (Oficina, 0ficina, OFICINA…): ver servicios/oficina_logica.py.
+from servicios.oficina_logica import es_oficina  # noqa: E402
 
 
 @router.get("/ubicaciones/reporte-conteo")

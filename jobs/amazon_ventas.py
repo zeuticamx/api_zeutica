@@ -417,8 +417,12 @@ def cargar_contexto() -> tuple:
         conn.close()
 
 
-def aplicar_ventas(agrupadas: list, dry_run: bool) -> dict:
-    """INSERT + descuento transaccional por línea. Devuelve contadores."""
+def aplicar_ventas(agrupadas: list, dry_run: bool, cambios_oficina: list | None = None) -> dict:
+    """INSERT + descuento transaccional por línea. Devuelve contadores.
+
+    Cada descuento (o regreso) de stock_bodega mueve también la tarjeta «Oficina» de ubicaciones;
+    los movimientos se agregan a `cambios_oficina` para que el llamador avise tras el commit."""
+    from servicios import ubicacion_oficina
     nuevas = [l for l in agrupadas if l.get("valida") and l.get("es_nueva")]
     regresar = [l for l in agrupadas if l.get("a_regresar")]
     stats = {"nuevas": len(nuevas), "descontadas": 0, "sin_stock": 0,
@@ -451,6 +455,8 @@ def aplicar_ventas(agrupadas: list, dry_run: bool) -> dict:
                 stats["sin_stock" if f and f[0] < l["cantidad_final"] else "descontadas"] += 1
             else:
                 stats["descontadas"] += 1
+                if cambios_oficina is not None:
+                    cambios_oficina.append(ubicacion_oficina.descontar_oficina(cur, l["sku"], l["cantidad_final"]))
         for l in regresar:
             cur.execute(
                 """UPDATE productos p JOIN ventasRegistro v ON v.sku = p.sku
@@ -460,6 +466,10 @@ def aplicar_ventas(agrupadas: list, dry_run: bool) -> dict:
                      AND v.inventario_descontado = 1""",
                 (l["id_venta"], l["sku"]))
             stats["regresadas"] += cur.rowcount
+            if cur.rowcount:
+                cambio = ubicacion_oficina.reponer_oficina(cur, l["sku"], l.get("cantidad_regresar"))
+                if cambios_oficina is not None:
+                    cambios_oficina.append(cambio)
         # Clientes potenciales (umbral n8n: múltiplos >=2, resto >=5).
         for l in [x for x in agrupadas if x.get("valida") and x.get("es_nueva")
                   and ((x.get("es_multiplo") and x.get("cantidad", 0) >= 2)
@@ -513,7 +523,11 @@ async def run_job(dry_run: bool | None = None, motivo: str = "manual", telegram:
             lineas = parse_report_bytes(raw)
             costos, existentes, registro, ordenes = cargar_contexto()
             agrupadas = agrupar_lineas(lineas, costos, existentes, registro, ordenes)
-            stats = aplicar_ventas(agrupadas, dry)
+            cambios_oficina: list = []
+            stats = aplicar_ventas(agrupadas, dry, cambios_oficina)
+            if not dry:
+                from servicios import ubicacion_oficina
+                await ubicacion_oficina.procesar_cambios(cambios_oficina, "job-amazon", "venta Amazon")
             for chunk in build_resumen(agrupadas):
                 await avisar(chunk)
             # Sin DRY_RUN el aviso refleja cambios reales; en simulación no se notifica.
