@@ -544,7 +544,7 @@ async def tiempos(incluir_intercambiadas: bool = False, actual: str = Depends(re
 @router.get("/pendientes/cronometro")
 async def cronometro_visor(actual: str = Depends(usuario_autenticado)):
     """Solo lectura: tareas 'en proceso' de los usuarios cronometrados, con su tiempo corrido.
-    Para los usuarios de USUARIOS_VISORES (hoy `ventas`) y gerencia; el resto recibe 403."""
+    Para los usuarios de USUARIOS_VISORES (hoy `ventas` y `cecilia`) y gerencia; el resto recibe 403."""
     if not (tiempo.es_visor(actual) or puede_ver_todo(actual)):
         raise HTTPException(status_code=403, detail="Sin permiso para ver el cronómetro")
     usuarios = list(tiempo.USUARIOS_CRONOMETRO)
