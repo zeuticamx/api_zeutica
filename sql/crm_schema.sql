@@ -34,7 +34,9 @@ CREATE TABLE IF NOT EXISTS crm_interacciones (
   version             INT          NOT NULL DEFAULT 1,
   editado_por         VARCHAR(50)  NULL,
   fecha_editado       DATETIME     NULL,
+  cotizacion_codigo   VARCHAR(100) NULL,
   creado              DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  INDEX idx_crm_inter_cotizacion (cotizacion_codigo),
   INDEX idx_crm_int_vendedor_fecha (vendedor, fecha),
   INDEX idx_crm_int_cliente_fecha (cliente_id, fecha),
   INDEX idx_crm_int_pendientes (seguimiento_cerrado, proxima_fecha)

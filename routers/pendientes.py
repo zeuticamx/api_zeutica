@@ -11,6 +11,7 @@ from servicios.permisos import requerir_gerencia, usuario_autenticado, es_gerenc
 from servicios.errores_db import detalle_error_db
 from servicios.telegram.notificacion import send_telegram_alert
 from servicios import pendientes_tiempo_logica as tiempo
+from servicios import pendientes_equipo_logica as equipo
 
 router =APIRouter(tags=["/pendientes"],responses={404: {"Mensaje":"No encontrado"}})
 load_dotenv()
@@ -386,15 +387,57 @@ def _estado(fila: dict) -> str:
     return str(fila.get("estado") or "").strip().lower()
 
 
+def _visible_para_equipo(cursor, nombre: str) -> bool:
+    """¿Se pueden ver entre compañeros las tareas de la cuenta `nombre`? Solo las de nivel `ventas`: gerencia
+    (USUARIOS_GERENCIA) y developer no, y una cuenta inexistente tampoco. El nivel se lee en cada petición
+    (un cambio de nivel surte efecto al instante) y falla cerrado (ver pendientes_equipo_logica)."""
+    nombre = str(nombre or "").strip()
+    cursor.execute("SELECT nombre_usuario, nivel FROM usuarios WHERE LOWER(nombre_usuario) = LOWER(%s)", (nombre,))
+    fila = cursor.fetchone()
+    if not fila:
+        return False
+    return equipo.visible_para_equipo(fila.get("nivel"), es_gerencia(fila.get("nombre_usuario")))
+
+
+def _exigir_visible_para_equipo(nombre: str) -> None:
+    """403 (el mismo para una cuenta excluida que para una inexistente: no revela cuál es) si las tareas de
+    `nombre` no se pueden ver entre compañeros. Un error de BD no deja pasar: falla con 500."""
+    conn, cursor = _conexion()
+    try:
+        visible = _visible_para_equipo(cursor, nombre)
+    except mysql.connector.Error as err:
+        raise HTTPException(status_code=500, detail=detalle_error_db(err, "Error al consultar pendientes"))
+    finally:
+        cursor.close()
+        conn.close()
+    if not visible:
+        raise HTTPException(status_code=403, detail="Los pendientes de ese usuario no están disponibles")
+
+
 def _alcance(usuario_token: str, usuario_param: Optional[str]) -> Optional[str]:
-    """Usuario cuyas tareas se consultan; None = todas (solo gerencia). Quien no es gerencia
-    solo puede consultar las suyas, aunque mande otro ?usuario=."""
+    """Usuario cuyas tareas se consultan; None = todas (solo gerencia y developer, que ven todo). Quien no
+    es gerencia ni developer consulta las suyas o, solo LEYENDO, las de un compañero de nivel `ventas`
+    (`?usuario=`); las de gerencia y developer no están disponibles (403)."""
     pedido = (usuario_param or "").strip()
     if puede_ver_todo(usuario_token):  # lectura: gerencia y developer
         return pedido or None
     if pedido and not _mismo_usuario(pedido, usuario_token):
-        raise HTTPException(status_code=403, detail="Solo puedes ver tus propios pendientes")
+        _exigir_visible_para_equipo(pedido)
+        return pedido
     return usuario_token
+
+
+def _lectura_ajena(actual: str, alcance: Optional[str]) -> bool:
+    """True si quien consulta lee las tareas de un compañero (no las suyas) sin ser gerencia ni developer."""
+    return bool(alcance) and not _mismo_usuario(alcance, actual) and not puede_ver_todo(actual)
+
+
+def _sin_cronometro(tareas):
+    """Quita el tiempo corrido (`segundosTranscurridos`) de lo que ve un compañero: el cronómetro solo lo
+    muestran el dueño y los visores de `/pendientes/cronometro`."""
+    for t in (tareas if isinstance(tareas, list) else [tareas]):
+        t.pop("segundosTranscurridos", None)
+    return tareas
 
 
 def _filtro_usuario(usuario: Optional[str]):
@@ -431,9 +474,11 @@ def _conexion():
 async def cola_listar(usuario: Optional[str] = None, actual: str = Depends(usuario_autenticado)):
     """Cola de atención en orden de prioridad. Sin ?usuario= trae la de todos (solo gerencia)."""
     alcance = _alcance(actual, usuario)
+    ajena = _lectura_ajena(actual, alcance)
     conn, cursor = _conexion()
     try:
-        return _cola(cursor, alcance)
+        cola = _cola(cursor, alcance)
+        return _sin_cronometro(cola) if ajena else cola
     except mysql.connector.Error as err:
         raise HTTPException(status_code=500, detail=detalle_error_db(err, "Error al consultar pendientes"))
     finally:
@@ -445,11 +490,13 @@ async def cola_listar(usuario: Optional[str] = None, actual: str = Depends(usuar
 async def cola_en_proceso(usuario: Optional[str] = None, actual: str = Depends(usuario_autenticado)):
     """Tareas abiertas ('en proceso'); un usuario puede tener varias."""
     alcance = _alcance(actual, usuario)
+    ajena = _lectura_ajena(actual, alcance)
     filtro, params = _filtro_usuario(alcance)
     conn, cursor = _conexion()
     try:
         cursor.execute(f"SELECT {_CAMPOS} FROM pendientes WHERE estado = 'en proceso'{filtro}", tuple(params))
-        return sorted((pendiente_json(f) for f in cursor.fetchall()), key=clave_orden)
+        tareas = sorted((pendiente_json(f) for f in cursor.fetchall()), key=clave_orden)
+        return _sin_cronometro(tareas) if ajena else tareas
     except mysql.connector.Error as err:
         raise HTTPException(status_code=500, detail=detalle_error_db(err, "Error al consultar pendientes en proceso"))
     finally:
@@ -461,12 +508,13 @@ async def cola_en_proceso(usuario: Optional[str] = None, actual: str = Depends(u
 async def cola_siguiente(usuario: Optional[str] = None, actual: str = Depends(usuario_autenticado)):
     """Próxima tarea a atender (sin tomarla)."""
     alcance = _alcance(actual, usuario)
+    ajena = _lectura_ajena(actual, alcance)
     conn, cursor = _conexion()
     try:
         cola = _cola(cursor, alcance)
         if not cola:
             raise HTTPException(status_code=404, detail="Cola vacía")
-        return cola[0]
+        return _sin_cronometro(cola[0]) if ajena else cola[0]
     except mysql.connector.Error as err:
         raise HTTPException(status_code=500, detail=detalle_error_db(err, "Error al consultar pendientes"))
     finally:
@@ -508,6 +556,35 @@ async def cola_estadisticas(usuario: Optional[str] = None, actual: str = Depends
     return resp
 
 
+@router.get("/pendientes/equipo")
+async def equipo_visible(actual: str = Depends(usuario_autenticado)):
+    """Compañeros cuyos pendientes se pueden ver (solo lectura): las cuentas de nivel `ventas`, sin la propia
+    sesión ni gerencia/developer. Cada una con cuántas tareas tiene en cola y en proceso. Abierta a toda sesión."""
+    conn, cursor = _conexion()
+    try:
+        cursor.execute("SELECT nombre_usuario, nivel FROM usuarios")
+        cuentas = [(f["nombre_usuario"], f.get("nivel")) for f in cursor.fetchall()]
+        nombres = equipo.cuentas_visibles(cuentas, actual, es_gerencia)
+        cursor.execute(
+            "SELECT LOWER(usuario) AS usuario,"
+            f" SUM(CASE WHEN estado = 'pendiente' AND {_VISIBLE} THEN 1 ELSE 0 END) AS en_cola,"
+            " SUM(CASE WHEN estado = 'en proceso' THEN 1 ELSE 0 END) AS en_proceso"
+            " FROM pendientes GROUP BY LOWER(usuario)"
+        )
+        conteos = {str(f["usuario"] or "").strip().lower(): f for f in cursor.fetchall()}
+    except mysql.connector.Error as err:
+        raise HTTPException(status_code=500, detail=detalle_error_db(err, "Error al consultar el equipo"))
+    finally:
+        cursor.close()
+        conn.close()
+    return {"usuarios": [
+        {"usuario": n,
+         "enCola": int((conteos.get(n.lower()) or {}).get("en_cola") or 0),
+         "enProceso": int((conteos.get(n.lower()) or {}).get("en_proceso") or 0)}
+        for n in nombres
+    ]}
+
+
 def _no_auto_revision(usuario: str):
     if tiempo.se_cronometra(usuario):
         raise HTTPException(status_code=403, detail="No puedes revisar tus propios tiempos")
@@ -544,7 +621,8 @@ async def tiempos(incluir_intercambiadas: bool = False, actual: str = Depends(re
 @router.get("/pendientes/cronometro")
 async def cronometro_visor(actual: str = Depends(usuario_autenticado)):
     """Solo lectura: tareas 'en proceso' de los usuarios cronometrados, con su tiempo corrido.
-    Para los usuarios de USUARIOS_VISORES (hoy `ventas` y `cecilia`) y gerencia; el resto recibe 403."""
+    Para los usuarios de USUARIOS_VISORES (hoy `cecilia` y `fparra`) y quien ve todo (gerencia y developer);
+    el resto recibe 403."""
     if not (tiempo.es_visor(actual) or puede_ver_todo(actual)):
         raise HTTPException(status_code=403, detail="Sin permiso para ver el cronómetro")
     usuarios = list(tiempo.USUARIOS_CRONOMETRO)
@@ -631,14 +709,19 @@ async def intercambiar(id_pendiente: int, datos: Optional[IntercambioCambio] = N
 
 @router.get("/pendientes/{id_pendiente}")
 async def cola_detalle(id_pendiente: int, actual: str = Depends(usuario_autenticado)):
-    """Una tarea por id, en cualquier estado. Quien no es gerencia solo ve las suyas (404 si no)."""
+    """Una tarea por id, en cualquier estado. Quien no es gerencia ni developer ve las suyas y las de compañeros
+    de nivel `ventas` (solo lectura); cualquier otra, o inexistente, da 404."""
     conn, cursor = _conexion()
     try:
         cursor.execute(f"SELECT {_CAMPOS} FROM pendientes WHERE id = %s", (id_pendiente,))
         fila = cursor.fetchone()
-        if not fila or not (puede_ver_todo(actual) or _mismo_usuario(fila["usuario"], actual)):
+        permitido = bool(fila) and (
+            puede_ver_todo(actual) or _mismo_usuario(fila["usuario"], actual) or _visible_para_equipo(cursor, fila["usuario"])
+        )
+        if not permitido:
             raise HTTPException(status_code=404, detail="No encontrado")
-        return pendiente_json(fila)
+        tarea = pendiente_json(fila)
+        return _sin_cronometro(tarea) if _lectura_ajena(actual, fila["usuario"]) else tarea
     except mysql.connector.Error as err:
         raise HTTPException(status_code=500, detail=detalle_error_db(err, "Error al consultar el pendiente"))
     finally:

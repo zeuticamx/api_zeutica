@@ -5,6 +5,7 @@
 # falsa en memoria que interpreta las pocas consultas que usa el router.
 # La app de prueba monta solo ventas.router, sin la dependencia de token de
 # main.py (esa se prueba en el login, no aquí).
+import copy
 from datetime import date
 from unittest.mock import AsyncMock
 
@@ -34,6 +35,7 @@ class FakeCursor:
     def execute(self, query, params=None):
         q = " ".join(query.split())
         self.db.ejecutados.append((q, params))
+        self.db.iniciar_transaccion()
         if self.db.error_en and self.db.error_en in q:
             raise self.db.error
         self._resultado, self.rowcount = [], 0
@@ -46,10 +48,27 @@ class FakeCursor:
             sku = params[0]
             if sku in self.db.stock:
                 self._resultado = [{"stock_bodega": self.db.stock[sku]}]
-        elif q.startswith("SELECT relacion_factura, COALESCE(cancelada, 0) AS cancelada FROM cotizaciones"):
+        elif q.startswith("SELECT relacion_factura, costo_envio, COALESCE(cancelada, 0) AS cancelada"):
             if params[0] in self.db.cotizaciones:
                 self._resultado = [{"relacion_factura": self.db.cotizaciones[params[0]],
-                                    "cancelada": 1 if params[0] in self.db.canceladas else 0}]
+                                    "costo_envio": self.db.fletes.get(params[0]),
+                                    "cancelada": 1 if params[0] in self.db.canceladas else 0,
+                                    "vendido": 1 if params[0] in self.db.vendidas else 0}]
+        elif q.startswith("UPDATE cotizaciones SET vendido = 1"):
+            self.db.vendidas.add(params[0])
+            self.rowcount = 1
+        elif q.startswith("SELECT ultimo FROM ordenes_venta_contador"):
+            self._resultado = [{"ultimo": self.db.contador}]
+        elif q.startswith("UPDATE ordenes_venta_contador"):
+            self.db.contador = params[0]
+        elif q.startswith("INSERT INTO ordenes_venta"):
+            folio, id_ventas, codigo, viva, flete, usuario, ahora = params
+            self.db.ordenes.append({"folio": folio, "id_ventas": id_ventas, "cotizacion_codigo": codigo,
+                                    "cotizacion_viva": viva, "flete_cotizado": flete,
+                                    "creada_por": usuario, "fecha_creada": ahora})
+            self.rowcount = 1
+        elif q.startswith("SELECT folio FROM ordenes_venta WHERE id_ventas"):
+            self._resultado = [{"folio": o["folio"]} for o in self.db.ordenes if o["id_ventas"] == params[0]][:1]
         elif q.startswith("INSERT INTO ventasRegistro"):
             fila = {"id_ventas": str(params[0]), "sku": params[1], "saldo_pendiente": params[11]}
             if len(params) > 12:
@@ -90,6 +109,11 @@ class FakeDB:
         self.registradas = []     # filas insertadas en ventasRegistro
         self.cotizaciones = {}    # codigo_cotizacion -> relacion_factura
         self.canceladas = set()   # codigos de cotizaciones canceladas
+        self.vendidas = set()     # codigos de cotizaciones con vendido = 1
+        self.fletes = {}          # codigo_cotizacion -> costo_envio
+        self.ordenes = []         # filas insertadas en ordenes_venta
+        self.contador = 0         # último folio de ordenes_venta_contador
+        self._snap = None         # estado al iniciar la transacción en curso (para rollback)
         self.stock = {}
         self.tarjetas = []        # filas de stock_ubicacion: {id, sku, warehouse_id, cantidad}
         self.ejecutados = []
@@ -102,11 +126,22 @@ class FakeDB:
     def cursor(self, dictionary=False, buffered=False):
         return FakeCursor(self)
 
+    _ESTADO = ("registradas", "stock", "tarjetas", "vendidas", "ordenes", "contador")
+
+    def iniciar_transaccion(self):
+        if self._snap is None:
+            self._snap = copy.deepcopy({k: getattr(self, k) for k in self._ESTADO})
+
     def commit(self):
         self.commits += 1
+        self._snap = None
 
     def rollback(self):
         self.rollbacks += 1
+        if self._snap is not None:
+            for k, v in self._snap.items():
+                setattr(self, k, v)
+        self._snap = None
 
     def is_connected(self):
         return True
@@ -502,13 +537,18 @@ def test_venta_de_cotizacion_ya_facturada_nace_facturada(client, db):
     assert {(v["cotizacion"], v["facturada"], v["factura"]) for v in db.registradas} == {("ZTC-8", 1, "F-200")}
 
 
-def test_venta_de_cotizacion_cancelada_da_409_y_no_registra_nada(client, db):
+def test_venta_de_cotizacion_cancelada_se_registra_sin_tocar_la_cotizacion(client, db):
+    # R13: antes daba 409; ahora la venta y la orden se crean, sin herencia ni marca de vendida.
     db.stock = {"A-001": 10, "B-002": 5}
-    db.cotizaciones = {"ZTC-9": None}
+    db.cotizaciones = {"ZTC-9": "F-1"}
     db.canceladas = {"ZTC-9"}
+    db.fletes = {"ZTC-9": 250}
     r = client.post("/ventas/registrar", json=venta_completa(facturable=True, cotizacion="ZTC-9"))
-    assert r.status_code == 409 and "cancelada" in r.json()["detail"]
-    assert db.registradas == [] and db.stock == {"A-001": 10, "B-002": 5}
+    assert r.status_code == 200, r.text
+    assert db.vendidas == set()
+    assert {(v["cotizacion"], v["facturada"], v["factura"]) for v in db.registradas} == {("ZTC-9", 0, None)}
+    (orden,) = db.ordenes
+    assert orden["cotizacion_codigo"] == "ZTC-9" and orden["cotizacion_viva"] is None and orden["flete_cotizado"] is None
 
 
 def test_venta_con_folio_inexistente_guarda_cotizacion_nula(client, db):

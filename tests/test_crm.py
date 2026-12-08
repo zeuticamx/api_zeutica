@@ -62,6 +62,16 @@ class FakeCursor:
         elif q.startswith("INSERT INTO crm_etapas_historial"):
             db.historial.append(params)
             self.rowcount = 1
+        elif q.startswith("SELECT id, cliente_id, COALESCE(vendido, 0) AS vendido, COALESCE(cancelada, 0) AS cancelada FROM cotizaciones WHERE codigo_cotizacion = %s FOR UPDATE"):
+            c = db.cotizaciones.get(params[0])
+            self._resultado = [dict(c, id=900)] if c else []
+        elif q.startswith("UPDATE cotizaciones SET cliente_id = %s WHERE codigo_cotizacion = %s AND cliente_id IS NULL"):
+            c = db.cotizaciones.get(params[1])
+            if c and c["cliente_id"] is None and not db.ligado_por_otro:
+                c["cliente_id"] = params[0]
+                self.rowcount = 1
+        elif q.startswith("UPDATE crm_interacciones SET seguimiento_cerrado = 1, version = version + 1 WHERE cliente_id = %s AND cotizacion_codigo"):
+            self.rowcount = db.abiertos_folio.get(params[1], 0)
         elif q.startswith("UPDATE crm_interacciones SET seguimiento_cerrado = 1, version = version + 1 WHERE cliente_id"):
             self.rowcount = db.abiertos.get(params[0], 0)
         elif q.startswith("INSERT INTO crm_interacciones"):
@@ -133,6 +143,15 @@ class FakeDB:
         # 12: la escribió luis, pero el cliente ya es de la cartera de ana (reasignado)
         self.interacciones = {10: {"vendedor": "ana"}, 11: {"vendedor": "luis"}, 12: {"vendedor": "luis", "dueno": "ana"}}
         self.abiertos = {3: 2}  # seguimientos abiertos por cliente
+        self.abiertos_folio = {"ZTC-1": 1}  # seguimientos abiertos por folio de cotización
+        self.cotizaciones = {
+            "ZTC-1": {"cliente_id": 3, "vendido": 0, "cancelada": 0},
+            "ZTC-2": {"cliente_id": None, "vendido": 0, "cancelada": 0},
+            "ZTC-3": {"cliente_id": 4, "vendido": 0, "cancelada": 0},
+            "ZTC-V": {"cliente_id": 3, "vendido": 1, "cancelada": 0},
+            "ZTC-C": {"cliente_id": 3, "vendido": 0, "cancelada": 1},
+        }
+        self.ligado_por_otro = False  # simula que otra sesión liga el folio entre el SELECT y el UPDATE
         self.historial = []
         self.evento = None            # fila única para SELECT e.id (autorización)
         self.eventos_insert = []      # params de INSERT INTO crm_eventos
@@ -583,6 +602,100 @@ def test_error_de_mysql_da_500_con_rollback(client, db):
     r = client.post("/crm/interacciones", json={"cliente_id": 3, "tipo": "llamada"}, headers=ANA)
     assert r.status_code == 500
     assert db.rollbacks == 1 and db.commits == 0
+
+
+# ---------- Interacciones con folio de cotización (spec 002, T4) ----------
+
+def _con_folio(folio="ZTC-1", cliente=3, **extra):
+    return {"cliente_id": cliente, "tipo": "llamada", "cotizacion_codigo": folio, **extra}
+
+
+def test_sin_folio_sigue_cerrando_todos_los_seguimientos_del_cliente(client, db):
+    r = client.post("/crm/interacciones", json={"cliente_id": 3, "tipo": "llamada"}, headers=ANA)
+    assert r.json()["seguimientos_cerrados"] == 2
+    assert "cotizacion_codigo" not in r.json()
+    assert db.consultas("SELECT id, cliente_id, COALESCE(vendido") == []
+    (q, _), = db.consultas("INSERT INTO crm_interacciones")
+    assert "cotizacion_codigo" not in q
+
+
+def test_con_folio_cierra_solo_los_seguimientos_de_ese_folio_y_lo_guarda(client, db):
+    r = client.post("/crm/interacciones", json=_con_folio(" ztc-1 "), headers=ANA)
+    assert r.status_code == 200
+    assert r.json()["seguimientos_cerrados"] == 1 and r.json()["cotizacion_codigo"] == "ZTC-1"
+    cierres = db.consultas("UPDATE crm_interacciones SET seguimiento_cerrado")
+    assert len(cierres) == 1
+    q, p = cierres[0]
+    assert "cotizacion_codigo = %s" in q and p == (3, "ZTC-1")
+    (qi, pi), = db.consultas("INSERT INTO crm_interacciones")
+    assert "cotizacion_codigo" in qi and pi[-1] == "ZTC-1"
+    assert db.commits == 1
+
+
+def test_con_folio_queda_en_mov_reg_y_telegram(client, db):
+    client.post("/crm/interacciones", json=_con_folio(), headers=ANA)
+    assert "ZTC-1" in db.movimientos[0][1]
+    assert "ZTC-1" in db.alertas[0]
+
+
+def test_con_folio_etapa_solo_si_viene(client, db):
+    client.post("/crm/interacciones", json=_con_folio(), headers=ANA)
+    assert db.historial == [] and db.cartera[3]["etapa"] == "en_seguimiento"
+    client.post("/crm/interacciones", json=_con_folio(etapa="cotizado"), headers=ANA)
+    assert db.cartera[3]["etapa"] == "cotizado"
+
+
+def test_con_folio_cliente_sin_cartera_se_asegura_igual_que_hoy(client, db):
+    db.cotizaciones["ZTC-2"]["cliente_id"] = 1
+    r = client.post("/crm/interacciones", json=_con_folio("ZTC-2", cliente=1), headers=ANA)
+    assert r.status_code == 200 and db.historial == [(1, "ana")]
+
+
+def test_folio_inexistente_da_422_y_no_escribe(client, db):
+    r = client.post("/crm/interacciones", json=_con_folio("ZTC-X"), headers=ANA)
+    assert r.status_code == 422 and db.consultas("INSERT INTO crm_interacciones") == [] and db.commits == 0
+
+
+def test_folio_de_otro_cliente_da_422(client, db):
+    r = client.post("/crm/interacciones", json=_con_folio("ZTC-3", cliente=3), headers=ANA)
+    assert r.status_code == 422 and db.consultas("INSERT INTO crm_interacciones") == [] and db.commits == 0
+
+
+@pytest.mark.parametrize("folio", ["ZTC-V", "ZTC-C"])
+def test_folio_vendido_o_cancelado_da_409(client, db, folio):
+    r = client.post("/crm/interacciones", json=_con_folio(folio), headers=ANA)
+    assert r.status_code == 409 and db.consultas("INSERT INTO crm_interacciones") == [] and db.commits == 0
+
+
+def test_folio_sin_cliente_se_liga_en_la_misma_transaccion(client, db):
+    r = client.post("/crm/interacciones", json=_con_folio("ZTC-2", cliente=4), headers=LUIS)
+    assert r.status_code == 200
+    assert db.cotizaciones["ZTC-2"]["cliente_id"] == 4
+    assert db.commits == 1 and db.rollbacks == 0
+
+
+def test_folio_ligado_por_otra_sesion_a_otro_cliente_da_409(client, db):
+    db.ligado_por_otro = True
+    r = client.post("/crm/interacciones", json=_con_folio("ZTC-2", cliente=4), headers=LUIS)
+    assert r.status_code == 409 and db.consultas("INSERT INTO crm_interacciones") == [] and db.commits == 0
+
+
+def test_error_al_insertar_con_folio_hace_rollback_conjunto(client, db):
+    db.error_en = "INSERT INTO crm_interacciones"
+    db.error = mysql.connector.Error("boom")
+    r = client.post("/crm/interacciones", json=_con_folio("ZTC-2", cliente=4), headers=LUIS)
+    assert r.status_code == 500 and db.rollbacks == 1 and db.commits == 0
+
+
+def test_folio_demasiado_largo_da_422(client, db):
+    r = client.post("/crm/interacciones", json=_con_folio("Z" * 101), headers=ANA)
+    assert r.status_code == 422
+
+
+def test_tipo_nota_se_acepta_en_filtros_pero_no_al_crear(client, db):
+    assert client.post("/crm/interacciones", json={"cliente_id": 3, "tipo": "nota"}, headers=ANA).status_code == 422
+    for ruta in ("/crm/interacciones?tipo=nota", "/crm/seguimientos?tipo=nota"):
+        assert client.get(ruta, headers=ANA).status_code == 200, ruta
 
 
 def test_resumen_endpoint_arma_reporte_con_filas_de_mysql(client, db):

@@ -32,6 +32,7 @@ from servicios import crm_busqueda
 from servicios import crm_exportacion
 from servicios import crm_metricas
 from servicios import mov_reg
+from servicios import ordenes_venta_logica
 from servicios.permisos import NIVEL_DEVELOPER, es_gerencia, nivel_usuario, puede_ver_todo, requerir_gerencia, usuario_autenticado
 from servicios.telegram.notificacion import send_telegram_alert
 from servicios.errores_db import detalle_error_db
@@ -46,6 +47,8 @@ EXPORT_MAX_FILAS = int(os.getenv("CRM_EXPORT_MAX_FILAS", "5000"))
 DIAS_PROXIMOS = 7  # "Mis seguimientos" muestra también lo de la próxima semana
 
 Tipo = Literal["llamada", "correo", "whatsapp", "reunion"]
+# Solo para filtrar: `nota` la escriben otros flujos (spec 002); no se puede crear desde aquí.
+TipoLectura = Literal["llamada", "correo", "whatsapp", "reunion", "nota"]
 Etapa = Literal["contacto_inicial", "en_seguimiento", "cotizado", "ganado", "perdido"]
 Resultado = Literal["contesto", "no_contesto", "interesado", "no_interesado", "pidio_cotizacion"]
 EstadoSeguimiento = Literal["vencidos", "hoy", "proximos"]
@@ -155,9 +158,18 @@ class InteraccionNueva(BaseModel):
     proxima_fecha: Optional[date] = None
     etapa: Optional[Etapa] = None  # cambio de etapa en la misma captura
     motivo_perdida: Optional[str] = Field(None, max_length=255)
+    cotizacion_codigo: Optional[str] = None  # folio de la cotización a la que da seguimiento
 
     _limpiar = field_validator("notas", "proxima_accion", "motivo_perdida")(_texto_opcional)
     _proxima = field_validator("proxima_fecha")(_validar_proxima_fecha)
+
+    @field_validator("cotizacion_codigo")
+    @classmethod
+    def folio_normalizado(cls, v):
+        folio = ordenes_venta_logica.normalizar_folio_cotizacion(v)
+        if folio is not None and len(folio) > 100:
+            raise ValueError("El folio de cotización no puede pasar de 100 caracteres")
+        return folio
 
     @field_validator("fecha")
     @classmethod
@@ -418,6 +430,8 @@ def _msg_interaccion(usuario, fila, datos, etapa_anterior, etapa_final, cambio_e
         f"• <b>Cliente:</b> {_esc(fila['nombre'])}",
         f"• <b>Vendedor:</b> {_esc(usuario)}",
     ]
+    if getattr(datos, "cotizacion_codigo", None):
+        lineas.append(f"• <b>Cotización:</b> {_esc(datos.cotizacion_codigo)}")
     if datos.resultado:
         lineas.append(f"• <b>Resultado:</b> {_RESULTADOS_TXT.get(datos.resultado, _esc(datos.resultado))}")
     if cambio_etapa:
@@ -643,32 +657,78 @@ async def crm_vendedores(usuario: str = Depends(usuario_autenticado)):
 
 # ---------- Interacciones ----------
 
+def _validar_y_ligar_cotizacion(cursor, folio: str, cliente_id: int) -> None:
+    """Bloquea la cotización y la valida para recibir seguimiento de este cliente. Si no tenía
+    cliente, la liga (en la misma transacción que la interacción)."""
+    cursor.execute(
+        "SELECT id, cliente_id, COALESCE(vendido, 0) AS vendido, COALESCE(cancelada, 0) AS cancelada FROM cotizaciones WHERE codigo_cotizacion = %s FOR UPDATE",
+        (folio,),
+    )
+    cot = cursor.fetchone()
+    if not cot:
+        raise HTTPException(status_code=422, detail=f"La cotización {folio} no existe")
+    ligado = cot.get("cliente_id")
+    if ligado is not None and int(ligado) != cliente_id:
+        raise HTTPException(status_code=422, detail=f"La cotización {folio} pertenece a otro cliente")
+    if int(cot.get("cancelada") or 0):
+        raise HTTPException(status_code=409, detail=f"La cotización {folio} está cancelada")
+    if int(cot.get("vendido") or 0):
+        raise HTTPException(status_code=409, detail=f"La cotización {folio} ya está vendida")
+    if ligado is None:
+        cursor.execute(
+            "UPDATE cotizaciones SET cliente_id = %s WHERE codigo_cotizacion = %s AND cliente_id IS NULL",
+            (cliente_id, folio),
+        )
+        if cursor.rowcount < 1:
+            raise HTTPException(status_code=409, detail=f"La cotización {folio} acaba de ligarse a otro cliente")
+
+
 @router.post("/crm/interacciones")
 async def crm_registrar_interaccion(datos: InteraccionNueva, usuario: str = Depends(usuario_autenticado)):
     """
     Registra una interacción. Si el cliente no estaba en el CRM entra en
     'contacto_inicial'. Los seguimientos abiertos del cliente se cierran: esta
     interacción es el seguimiento. Opcionalmente cambia la etapa en la misma captura.
+    Con `cotizacion_codigo` la interacción da seguimiento a esa cotización: solo se cierran los
+    seguimientos de ese folio (no los demás del cliente) y, si la cotización no tenía cliente, se liga.
     """
     conn = get_db_connection()
     cursor = conn.cursor(dictionary=True)
     try:
         fila = _cliente_autorizado(cursor, datos.cliente_id, usuario)
+        folio = datos.cotizacion_codigo
+        if folio:
+            _validar_y_ligar_cotizacion(cursor, folio, datos.cliente_id)
         etapa_actual = _asegurar_cartera(cursor, fila, usuario)
 
-        cursor.execute(
-            "UPDATE crm_interacciones SET seguimiento_cerrado = 1, version = version + 1 WHERE cliente_id = %s AND seguimiento_cerrado = 0 AND eliminado = 0",
-            (datos.cliente_id,),
-        )
+        if folio:
+            cursor.execute(
+                "UPDATE crm_interacciones SET seguimiento_cerrado = 1, version = version + 1 WHERE cliente_id = %s AND cotizacion_codigo = %s AND seguimiento_cerrado = 0 AND eliminado = 0",
+                (datos.cliente_id, folio),
+            )
+        else:
+            cursor.execute(
+                "UPDATE crm_interacciones SET seguimiento_cerrado = 1, version = version + 1 WHERE cliente_id = %s AND seguimiento_cerrado = 0 AND eliminado = 0",
+                (datos.cliente_id,),
+            )
         cerrados = cursor.rowcount
 
-        cursor.execute(
-            """INSERT INTO crm_interacciones
-               (cliente_id, vendedor, tipo, fecha, resultado, notas, proxima_accion, proxima_fecha)
-               VALUES (%s, %s, %s, %s, %s, %s, %s, %s)""",
-            (datos.cliente_id, usuario, datos.tipo, datos.fecha or ahora_mx(), datos.resultado,
-             datos.notas, datos.proxima_accion, datos.proxima_fecha),
-        )
+        valores = (datos.cliente_id, usuario, datos.tipo, datos.fecha or ahora_mx(), datos.resultado,
+                   datos.notas, datos.proxima_accion, datos.proxima_fecha)
+        if folio:
+            cursor.execute(
+                """INSERT INTO crm_interacciones
+                   (cliente_id, vendedor, tipo, fecha, resultado, notas, proxima_accion, proxima_fecha, cotizacion_codigo)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                valores + (folio,),
+            )
+        else:
+            cursor.execute(
+                """INSERT INTO crm_interacciones
+                   (cliente_id, vendedor, tipo, fecha, resultado, notas, proxima_accion, proxima_fecha)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s)""",
+                valores,
+            )
         nuevo_id = cursor.lastrowid
 
         etapa_final = etapa_actual
@@ -678,14 +738,18 @@ async def crm_registrar_interaccion(datos: InteraccionNueva, usuario: str = Depe
             etapa_final = datos.etapa
 
         conn.commit()
-        mov_reg.registrar_movimiento(usuario, f"Registró {datos.tipo} con {fila['nombre']}", "CRM")
+        sufijo = f" (cotización {folio})" if folio else ""
+        mov_reg.registrar_movimiento(usuario, f"Registró {datos.tipo} con {fila['nombre']}{sufijo}", "CRM")
         _alertar(_msg_interaccion(usuario, fila, datos, etapa_actual, etapa_final, cambio_etapa))
-        return {
+        respuesta = {
             "id": nuevo_id,
             "cliente_id": datos.cliente_id,
             "etapa": etapa_final,
             "seguimientos_cerrados": max(cerrados or 0, 0),
         }
+        if folio:
+            respuesta["cotizacion_codigo"] = folio
+        return respuesta
     except mysql.connector.Error as err:
         _error_db(conn, err, "registrar")
     finally:
@@ -698,7 +762,7 @@ async def crm_bitacora(
     desde: Optional[date] = None,
     hasta: Optional[date] = None,
     vendedor: Optional[List[str]] = Query(None),
-    tipo: Optional[List[Tipo]] = Query(None),
+    tipo: Optional[List[TipoLectura]] = Query(None),
     resultado: Optional[List[Resultado]] = Query(None),
     q: Optional[str] = Query(None, max_length=crm_busqueda.Q_MAX),
     cliente_id: Optional[int] = None,
@@ -766,7 +830,7 @@ async def crm_bitacora(
 @router.get("/crm/interacciones/exportar")
 async def crm_exportar_bitacora(
     vendedor: Optional[List[str]] = Query(None),
-    tipo: Optional[List[Tipo]] = Query(None),
+    tipo: Optional[List[TipoLectura]] = Query(None),
     usuario: str = Depends(requerir_gerencia),
 ):
     """
@@ -927,7 +991,7 @@ async def crm_eliminar_interaccion(interaccion_id: int, usuario: str = Depends(u
 async def crm_seguimientos(
     vendedor: Optional[str] = None,
     q: Optional[str] = Query(None, max_length=crm_busqueda.Q_MAX),
-    tipo: Optional[List[Tipo]] = Query(None),
+    tipo: Optional[List[TipoLectura]] = Query(None),
     estado: Optional[List[EstadoSeguimiento]] = Query(None),
     usuario: str = Depends(usuario_autenticado),
 ):
@@ -1217,7 +1281,7 @@ async def crm_metricas_resumen(
     desde: Optional[date] = None,
     hasta: Optional[date] = None,
     vendedor: Optional[List[str]] = Query(None),
-    tipo: Optional[List[Tipo]] = Query(None),
+    tipo: Optional[List[TipoLectura]] = Query(None),
     usuario: str = Depends(usuario_autenticado),
 ):
     """Totales por tipo, tabla por vendedor, serie diaria y seguimientos vencidos."""

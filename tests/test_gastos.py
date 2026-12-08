@@ -111,7 +111,9 @@ def test_gerencia_edita_gasto(client, db):
     assert db.movimientos[0][0] == "gerencia" and "Editó el gasto 1" in db.movimientos[0][1]
 
 
-def test_fparra_tambien_es_gerencia(client, db):
+def test_fparra_tambien_es_gerencia(client, db, monkeypatch):
+    # No depender del .env local: fparra es gerencia solo si está en USUARIOS_GERENCIA.
+    monkeypatch.setenv("USUARIOS_GERENCIA", "gerencia,fparra")
     assert client.put("/gastos/1", json=CAMBIOS, headers=auth("tok-fparra")).status_code == 200
 
 

@@ -13,7 +13,7 @@ CDMX = ZoneInfo("America/Mexico_City")
 USUARIOS_CRONOMETRO = ("fparra",)
 FORMATO = "%Y-%m-%d %H:%M:%S"
 # Usuarios que solo VEN el cronómetro de los cronometrados (sin poder operarlo).
-USUARIOS_VISORES = ("ventas", "cecilia")
+USUARIOS_VISORES = ("cecilia", "fparra")  # espejo de USUARIOS_VISORES en panel_gerencia/src/pendientes-tiempo.js
 
 
 def se_cronometra(usuario) -> bool:

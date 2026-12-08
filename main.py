@@ -1,5 +1,6 @@
 # fichero para backend
 import bcrypt, asyncpg
+import asyncio
 import sys
 from contextlib import asynccontextmanager  # <-- Añadido para el lifespan
 
@@ -18,9 +19,10 @@ from slowapi.errors import RateLimitExceeded
 from servicios.permisos import usuario_autenticado, asegurar_columna_token_expira, asegurar_columna_nivel, nivel_usuario, token_horas, es_gerencia
 from routers import cotizacionesBack, productos, ventas, clientes, traspaso, gastos, compras, cleanest, cuentas_pendientes,\
       abonos, estadisticas, inventario, empleados, notificaciones, cuentas_pagar, consulta_registros, pendientes, proveedores, genera_cotizacion, sofi_conversaciones, embarques, sofi_notificaciones, whatsapp_plantillas, skydropx
-from routers import crm, comisiones, prospectos, jobs, meli_webhook, meli_promos, anaqueles, reorden, landed_cost, mercado_ads, competencia, meli_stock_config, usuarios, app_movil
+from routers import crm, comisiones, prospectos, jobs, meli_webhook, meli_promos, anaqueles, reorden, landed_cost, mercado_ads, competencia, meli_stock_config, usuarios, app_movil, ordenes_venta
 import mysql.connector
 from servicios import skydropx_envios
+from servicios import ordenes_venta_db
 from fastapi.middleware.cors import CORSMiddleware
 import os, secrets
 from dotenv import load_dotenv
@@ -106,6 +108,12 @@ async def lifespan(app: FastAPI):
         crm.asegurar_columnas_edicion()
     except Exception as e:
         print(f"❌ No se pudieron crear las tablas del CRM: {e}")
+
+    # Órdenes de venta: tablas, contador de folio y columnas nuevas (depende de crm_interacciones)
+    try:
+        ordenes_venta_db.asegurar_tablas_ordenes()
+    except Exception as e:
+        print(f"❌ No se pudieron crear las tablas de órdenes de venta: {e}")
 
     # Tablas de prospectos (prospectos + seguimientos)
     try:
@@ -392,6 +400,34 @@ async def lifespan(app: FastAPI):
         except Exception as e:
             print(f"❌ No se pudo programar el job stock MeLi: {e}")
 
+    # Backfill de órdenes de venta históricas (spec 002, T6): en segundo plano, sin bloquear el arranque.
+    # Corre en un hilo (usa conexiones MySQL síncronas); una excepción solo se registra en el log y se
+    # reintenta en el siguiente arranque. El GET_LOCK evita que dos réplicas lo ejecuten a la vez.
+    async def _backfill_ordenes_venta():
+        import logging
+        from servicios import ordenes_venta_backfill
+        try:
+            await asyncio.to_thread(ordenes_venta_backfill.ejecutar_backfill)
+        except Exception:
+            logging.getLogger("zeutica.ordenes_backfill").exception("Falló el backfill de órdenes de venta")
+
+    # ORDENES_BACKFILL_ENABLED=0 lo apaga (por defecto corre).
+    if os.getenv("ORDENES_BACKFILL_ENABLED", "1") != "0":
+        app.state.backfill_ordenes_tarea = asyncio.create_task(_backfill_ordenes_venta())
+
+    # Volcado del seguimiento anterior de las cotizaciones al CRM (spec 002, T7): mismo patrón que el backfill.
+    # SEGUIMIENTO_VOLCADO_ENABLED=0 lo apaga (por defecto corre). Excepciones solo al log.
+    async def _volcar_seguimiento_cotizaciones():
+        import logging
+        from servicios import cotizacion_seguimiento_volcado
+        try:
+            await asyncio.to_thread(cotizacion_seguimiento_volcado.volcar_pendientes)
+        except Exception:
+            logging.getLogger("zeutica.seguimiento_volcado").exception("Falló el volcado del seguimiento de cotizaciones")
+
+    if os.getenv("SEGUIMIENTO_VOLCADO_ENABLED", "1") != "0":
+        app.state.volcado_seguimiento_tarea = asyncio.create_task(_volcar_seguimiento_cotizaciones())
+
     yield  # Aquí corre la aplicación normal
 
     # Apagar scheduler + pool al cerrar la API
@@ -479,6 +515,7 @@ app.include_router(meli_stock_config.router, dependencies=[Depends(obtener_usuar
 app.include_router(landed_cost.router, dependencies=[Depends(obtener_usuario_actual)])
 # Descarga del APK (URL prefirmada de S3): cualquier sesión.
 app.include_router(app_movil.router, dependencies=[Depends(obtener_usuario_actual)])
+app.include_router(ordenes_venta.router, dependencies=[Depends(obtener_usuario_actual)])
 
 # Sin obtener_usuario_actual a proposito: el WebSocket valida el token por query
 # param y el POST de escalacion valida X-API-Key (n8n no tiene sesion de usuario).

@@ -14,7 +14,11 @@ from servicios.errores_db import detalle_error_db
 from servicios import cotizacion_cancelacion as cancelacion
 from servicios import cotizacion_seguimiento as seguimiento_cat
 from servicios import skydropx_envios
-from servicios.permisos import usuario_autenticado, es_gerencia
+from servicios.permisos import usuario_autenticado, es_gerencia, requerir_gerencia
+from servicios import ordenes_venta_db
+from servicios import cotizacion_seguimiento_volcado as seguimiento_volcado
+from servicios import ordenes_venta_logica
+from routers.crm import hoy_mx
 
 router =APIRouter(tags=["/cotizaciones"],responses={404: {"Mensaje":"No encontrado"}})
 load_dotenv() # Cargar credenciales .env
@@ -79,6 +83,23 @@ async def obtener_nuevo_codigo():
         return {"nuevo_codigo": nuevo_codigo}
     except mysql.connector.Error as err:
         print(f"Error BD en nuevo-codigo: {err}")
+        raise HTTPException(status_code=500, detail=detalle_error_db(err, "Error BD"))
+    finally:
+        connection.close()
+
+
+@router.get("/cotizaciones/seguimiento-volcado/estado")
+async def estado_volcado_seguimiento(usuario: str = Depends(requerir_gerencia)):
+    """Señal de que terminó el volcado del seguimiento anterior al CRM (spec 002, R39). Solo gerencia
+    (developer puede leer). El panel que retira el selector se despliega con pendientes_con_cliente = 0."""
+    connection = get_db_connection()
+    try:
+        with connection.cursor(dictionary=True) as cursor:
+            estado = seguimiento_volcado.contar_estado(cursor)
+        connection.commit()  # cierra el snapshot REPEATABLE READ
+        return estado
+    except mysql.connector.Error as err:
+        connection.rollback()
         raise HTTPException(status_code=500, detail=detalle_error_db(err, "Error BD"))
     finally:
         connection.close()
@@ -156,6 +177,28 @@ async def guardar_cotizacion(cot: CotizacionSchema):
     finally:
         connection.close()
 
+def _agregar_proxima_accion(cursor, cotizaciones: list, hoy) -> None:
+    """Agrega proxima_accion / proxima_fecha / proxima_vencida a cada cotización según los
+    seguimientos abiertos que apuntan a su folio (crm_interacciones.cotizacion_codigo).
+    Si la consulta falla (p. ej. columna aún no migrada) no rompe el listado: queda sin próxima acción."""
+    por_folio = {}
+    try:
+        cursor.execute(
+            "SELECT id, cotizacion_codigo, fecha, proxima_accion, proxima_fecha, seguimiento_cerrado "
+            "FROM crm_interacciones WHERE cotizacion_codigo IS NOT NULL AND eliminado = 0 "
+            "AND seguimiento_cerrado = 0 AND proxima_fecha IS NOT NULL"
+        )
+        for f in cursor.fetchall() or []:
+            por_folio.setdefault(f["cotizacion_codigo"], []).append(f)
+    except mysql.connector.Error as err:
+        print(f"No se pudo leer la próxima acción de las cotizaciones: {err}")
+    for cot in cotizaciones:
+        prox = ordenes_venta_logica.proxima_accion(por_folio.get(cot["codigo_cotizacion"], []), hoy)
+        cot["proxima_accion"] = prox["proxima_accion"] if prox else None
+        cot["proxima_fecha"] = str(prox["proxima_fecha"]) if prox else None
+        cot["proxima_vencida"] = bool(prox["vencida"]) if prox else False
+
+
 @router.get("/consulta/cotizacion")
 async def consulta_cotizacion():
     """
@@ -183,6 +226,7 @@ async def consulta_cotizacion():
                     c.seguimiento_otros,
                     c.fecha_vencimiento,
                     c.usuario,
+                    c.cliente_id,
                     COALESCE(c.cancelada, 0) AS cancelada,
                     c.fecha_cancelada,
                     c.cancelada_por,
@@ -222,6 +266,7 @@ async def consulta_cotizacion():
                         # mostrar con sus pestañas Vigentes / Vencidas / Todas.
                         "fecha_vencimiento": str(fila["fecha_vencimiento"]) if isinstance(fila["fecha_vencimiento"], (datetime.date, datetime.datetime)) else fila["fecha_vencimiento"],
                         "usuario": fila["usuario"],
+                        "cliente_id": fila.get("cliente_id"),
                         "cancelada": int(fila["cancelada"] or 0),
                         "fecha_cancelada": str(fila["fecha_cancelada"]) if fila["fecha_cancelada"] else None,
                         "cancelada_por": fila["cancelada_por"],
@@ -241,6 +286,7 @@ async def consulta_cotizacion():
 
             # Convertimos el diccionario acumulador en una lista limpia para retornar como JSON
             lista_final = list(cotizaciones_acumuladas.values())
+            _agregar_proxima_accion(cursor, lista_final, hoy_mx())
 
             return {"cotizaciones": lista_final}
 
@@ -502,21 +548,18 @@ class vendido(BaseModel):
 @router.post("/cotizaciones/vendido")
 async def marcar_vendido(vendido: vendido):
     """
-    Marca como vendida una cotizacion para que ya no este disponible en seccion de ventas.
+    Marca como vendida una cotización (marca manual, sin orden). Idempotente: marcar una ya
+    vendida responde 200. Una cancelada da 409. Desmarcar ya no se permite por aquí (409 siempre):
+    la vía es POST /cotizaciones/{codigo}/reabrir, solo gerencia.
     """
+    if not vendido.vendido:
+        raise HTTPException(status_code=409, detail="Solo gerencia puede reabrir una cotización vendida")
     connection = get_db_connection()
     try:
         with connection.cursor() as cursor:
-            # Marcar como vendida una cancelada no se permite (desmarcarla sí).
-            if vendido.vendido:
-                cancelacion.exigir_no_cancelada(cursor, vendido.codigo_cotizacion)
+            cancelacion.exigir_no_cancelada(cursor, vendido.codigo_cotizacion)
 
-            # Insertar en la tabla principal (Maestro)
-            sql_maestro = """
-              UPDATE cotizaciones SET vendido = %s WHERE codigo_cotizacion = %s
-            """
-
-            cursor.execute(sql_maestro, (vendido.vendido, vendido.codigo_cotizacion))
+            cursor.execute("UPDATE cotizaciones SET vendido = 1 WHERE codigo_cotizacion = %s", (vendido.codigo_cotizacion,))
 
             connection.commit()
             return {"status": "success"}
@@ -529,6 +572,62 @@ async def marcar_vendido(vendido: vendido):
         print(f"Error inesperado: {e}")
         raise HTTPException(status_code=500, detail=detalle_error_db(e, "Error interno del servidor"))
     
+    finally:
+        connection.close()
+
+
+class ReabrirCotizacion(BaseModel):
+    motivo: Optional[str] = None
+
+
+@router.post("/cotizaciones/{codigo_cotizacion}/reabrir")
+async def reabrir_cotizacion(codigo_cotizacion: str, datos: ReabrirCotizacion = ReabrirCotizacion(),
+                             usuario: str = Depends(requerir_gerencia)):
+    """
+    Reabre una cotización vendida (solo gerencia; developer 403 por ser POST). 404 si no existe;
+    409 si no está vendida, está cancelada o alguna orden activa la cita. En una transacción con
+    FOR UPDATE pone vendido = 0 y libera la unicidad de las órdenes (canceladas) que la citaban.
+    """
+    motivo = cancelacion.normalizar_motivo(datos.motivo)
+    connection = get_db_connection()
+    try:
+        with connection.cursor(dictionary=True) as cursor:
+            cursor.execute(
+                "SELECT usuario, COALESCE(vendido, 0) AS vendido, COALESCE(cancelada, 0) AS cancelada "
+                "FROM cotizaciones WHERE codigo_cotizacion = %s FOR UPDATE", (codigo_cotizacion,))
+            fila = cursor.fetchone()
+            if not fila:
+                connection.rollback()
+                raise HTTPException(status_code=404, detail=f"Cotización {codigo_cotizacion} no encontrada")
+            if fila["cancelada"]:
+                connection.rollback()
+                raise HTTPException(status_code=409, detail=cancelacion.mensaje_cancelada(codigo_cotizacion))
+            if not fila["vendido"]:
+                connection.rollback()
+                raise HTTPException(status_code=409, detail=f"La cotización {codigo_cotizacion} no está vendida")
+            if ordenes_venta_db.existe_orden_activa(cursor, codigo_cotizacion):
+                connection.rollback()
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"La cotización {codigo_cotizacion} tiene una orden de venta activa; cancela la venta antes de reabrirla")
+
+            cursor.execute("UPDATE cotizaciones SET vendido = 0 WHERE codigo_cotizacion = %s", (codigo_cotizacion,))
+            ordenes_venta_db.liberar_cotizacion_viva(cursor, codigo_cotizacion)
+            connection.commit()
+
+        detalle = f" Motivo: {motivo}" if motivo else ""
+        try:
+            mov_reg.registrar_movimiento(usuario, f"Reabrió la cotización {codigo_cotizacion}.{detalle}", "Cotizaciones")
+        except mysql.connector.Error as err:
+            print(f"Cotización {codigo_cotizacion} reabierta, pero falló la bitácora: {err}")
+        return {"status": "success", "mensaje": f"Cotización {codigo_cotizacion} reabierta"}
+
+    except HTTPException:
+        raise
+    except mysql.connector.Error as err:
+        connection.rollback()
+        print(f"Error BD al reabrir cotización: {err}")
+        raise HTTPException(status_code=500, detail=detalle_error_db(err, "Error BD"))
     finally:
         connection.close()
 

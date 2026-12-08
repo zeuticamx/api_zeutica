@@ -10,6 +10,8 @@ from servicios.telegram.notificacion import send_telegram_alert
 from routers import comisiones
 from servicios.errores_db import detalle_error_db
 from servicios.permisos import usuario_autenticado
+from servicios import ordenes_venta_db, ordenes_venta_logica
+from servicios.pendientes_tiempo_logica import ahora_mx
 
 router =APIRouter(tags=["/ventas"],responses={404: {"Mensaje":"No encontrado"}})
 load_dotenv() # Carga de credenciales .env
@@ -152,24 +154,29 @@ def existe_id_venta(cursor, id_venta) -> bool:
 
 def cotizacion_de_origen(cursor, folio):
     """
-    (folio, factura) de la cotización de la que sale la venta. No hay FK entre
-    ventasRegistro y cotizaciones: un folio vacío o inexistente queda como (None, None).
-    factura es la relacion_factura si la cotización ya se facturó (pasa antes de
-    registrar la venta: es el caso del job de cotizaciones por vender).
+    Cotización de la que sale la venta, con candado (R2): devuelve
+    (folio normalizado, factura, flete, cancelada, vendida). Sin FK entre ventasRegistro y
+    cotizaciones: un folio vacío o inexistente queda como (None, None, None, False, False).
+    `FOR UPDATE` serializa dos ventas simultáneas de la misma cotización: la segunda ve
+    `vendido = 1` y recibe 409. Se llama ANTES de bloquear los SKU (nadie bloquea SKU y luego
+    cotización, así que no hay ciclo). factura es la relacion_factura si la cotización ya se
+    facturó (caso del job de cotizaciones por vender); flete es costo_envio (None = sin dato).
     """
-    folio = str(folio or "").strip()
+    folio = ordenes_venta_logica.normalizar_folio_cotizacion(folio)
     if not folio:
-        return None, None
-    cursor.execute("SELECT relacion_factura, COALESCE(cancelada, 0) AS cancelada FROM cotizaciones WHERE codigo_cotizacion = %s LIMIT 1", (folio,))
+        return None, None, None, False, False
+    cursor.execute(
+        "SELECT relacion_factura, costo_envio, COALESCE(cancelada, 0) AS cancelada, "
+        "COALESCE(vendido, 0) AS vendido FROM cotizaciones WHERE codigo_cotizacion = %s LIMIT 1 FOR UPDATE",
+        (folio,),
+    )
     filas = cursor.fetchall()
     if not filas:
-        return None, None
-    # Una cotización cancelada no origina ventas (el modal de Ventas ya no la lista; esto cubre
-    # una cancelación posterior a cargarla en el carrito).
-    if filas[0].get("cancelada"):
-        raise HTTPException(status_code=409, detail=f"La cotización {folio} está cancelada")
-    factura = str(filas[0]["relacion_factura"] or "").strip() or None
-    return folio, factura
+        return None, None, None, False, False
+    fila = filas[0]
+    factura = str(fila["relacion_factura"] or "").strip() or None
+    flete = fila.get("costo_envio")
+    return folio, factura, flete, bool(fila.get("cancelada")), bool(fila.get("vendido"))
 
 
 def es_conflicto_de_venta(err: mysql.connector.Error) -> bool:
@@ -378,19 +385,34 @@ async def registrar_venta_completa(venta: VentaCompletaSchema):
     items_por_sku = sorted(venta.items, key=lambda i: i.sku)
     stock_previo = {}
     cambios_oficina = []
-    folio, factura = None, None
+    folio, factura, folio_orden = None, None, None
 
     connection = get_db_connection()
     try:
         with connection.cursor(dictionary=True) as cursor:
 
-            # A. El id de venta no debe existir.
+            # A. El id de venta no debe existir. Si ya existe, el 409 trae el folio de su orden (R12).
             if existe_id_venta(cursor, venta.id_venta):
+                detalle = mensaje_venta_duplicada(venta.id_venta)
+                try:
+                    existente = ordenes_venta_db.folio_de_orden(cursor, venta.id_venta)
+                except mysql.connector.Error:
+                    existente = None
                 connection.rollback()
-                raise HTTPException(status_code=409, detail=mensaje_venta_duplicada(venta.id_venta))
+                raise HTTPException(status_code=409, detail=f"{detalle} (Orden {existente})" if existente else detalle)
 
-            # Si la cotización de origen ya tiene factura, la venta nace facturada.
-            folio, factura = cotizacion_de_origen(cursor, venta.cotizacion)
+            # A2. La cotización se bloquea ANTES que los SKU (R2). Si la cotización ya está vendida
+            # (a mano, histórica o con orden) la venta se rechaza, sea o no del portal (R7).
+            # Una cancelada no se hereda ni se marca (R13); si ya tiene factura, la venta nace facturada.
+            folio, factura, flete, cot_cancelada, cot_vendida = cotizacion_de_origen(cursor, venta.cotizacion)
+            if cot_vendida and not cot_cancelada:
+                connection.rollback()
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"La cotización {folio} ya está vendida; pide a gerencia que la reabra",
+                )
+            if cot_cancelada:
+                factura = None
 
             # B. Verificar stock de cada SKU bloqueando su fila.
             for item in items_por_sku:
@@ -441,7 +463,34 @@ async def registrar_venta_completa(venta: VentaCompletaSchema):
                 # Descontar la tarjeta «Oficina» (puede quedar en negativo; nunca rompe la venta).
                 cambios_oficina.append(ubicacion_oficina.descontar_oficina(cursor, item.sku, item.cantidad))
 
+            # E. Cotización existente y no cancelada = vendida en la misma transacción (R6), aunque la
+            # venta sea de una plataforma excluida (en ese caso no hay orden).
+            if folio and not cot_cancelada:
+                cursor.execute("UPDATE cotizaciones SET vendido = 1 WHERE codigo_cotizacion = %s", (folio,))
+
+            # F. Orden de venta (R1, R11): sin SAVEPOINT, cualquier fallo revierte toda la venta.
+            partidas_canal = [{"plataforma": venta.plataforma, "nombreComprador": venta.nombreComprador}
+                              for _ in venta.items]
+            if ordenes_venta_logica.es_venta_portal(partidas_canal):
+                try:
+                    folio_orden = ordenes_venta_db.crear_orden(
+                        cursor, venta.id_venta,
+                        {"codigo": folio, "cancelada": cot_cancelada} if folio else None,
+                        None if cot_cancelada else flete, venta.usuario, ahora_mx(),
+                    )
+                except mysql.connector.Error as err:
+                    if err.errno == errorcode.ER_DUP_ENTRY and "cotizacion_viva" in str(err.msg or err):
+                        connection.rollback()
+                        raise HTTPException(
+                            status_code=409,
+                            detail=f"La cotización {folio} ya tiene una orden de venta; pide a gerencia que la reabra",
+                        )
+                    raise
+
             connection.commit()
+
+    except HTTPException:
+        raise
 
     except mysql.connector.Error as err:
         connection.rollback()
@@ -450,12 +499,23 @@ async def registrar_venta_completa(venta: VentaCompletaSchema):
             raise HTTPException(status_code=409, detail=mensaje_venta_duplicada(venta.id_venta))
         raise HTTPException(status_code=500, detail=detalle_error_db(err, "Error en base de datos"))
 
+    except Exception as err:
+        # Fallo no SQL (p. ej. contador de folios inexistente): no se registra una venta sin orden.
+        connection.rollback()
+        print(f"Error al registrar la venta {venta.id_venta}: {err!r}")
+        raise HTTPException(status_code=500, detail="Error al registrar la venta")
+
     finally:
         if connection.is_connected():
             connection.close()
 
-    # E. La venta ya quedó confirmada: un fallo en la bitácora no debe responder
+    # G. La venta ya quedó confirmada: un fallo en la bitácora no debe responder
     # error y provocar que el usuario la vuelva a capturar.
+    if folio_orden:
+        try:
+            mov_reg.registrar_movimiento(venta.usuario, f"Creó orden {folio_orden} (venta '{venta.id_venta}')", "Ventas")
+        except mysql.connector.Error as err:
+            print(f"Venta {venta.id_venta} registrada, pero falló la bitácora de la orden {folio_orden}: {err}")
     total_operacion = sum(i.precio * i.cantidad for i in venta.items)
     saldo_inicial = total_operacion if es_credito else 0.00
     for item in venta.items:
@@ -512,6 +572,7 @@ async def registrar_venta_completa(venta: VentaCompletaSchema):
         "nuevo_stock": {i.sku: stock_previo[i.sku] - i.cantidad for i in venta.items},
         "facturable": venta.facturable,
         "facturada": bool(factura),
+        "orden": {"folio": folio_orden} if folio_orden else None,
     }
 
 

@@ -1,6 +1,6 @@
 # Tests de la cola de pendientes por usuario (routers/pendientes.py), migrada de api_java:
 # orden, visibilidad, alcance por usuario/gerencia, atender, terminar con recurrencia y estadísticas.
-from datetime import date
+from datetime import date, datetime
 
 import pytest
 from fastapi import FastAPI
@@ -64,6 +64,20 @@ class FakeCursor:
             self._res = [{"estado": k, "n": v} for k, v in cuenta.items()]
         elif q.startswith("SELECT nombre_usuario FROM usuarios WHERE LOWER(nombre_usuario) = LOWER(%s)"):
             self._res = [{"nombre_usuario": u} for u in db.usuarios if u.lower() == params[0].lower()]
+        elif q.startswith("SELECT nombre_usuario, nivel FROM usuarios WHERE LOWER(nombre_usuario) = LOWER(%s)"):
+            self._res = [{"nombre_usuario": u, "nivel": db.niveles.get(u.lower(), "ventas")}
+                         for u in db.usuarios if u.lower() == params[0].lower()]
+        elif q == "SELECT nombre_usuario, nivel FROM usuarios":
+            self._res = [{"nombre_usuario": u, "nivel": db.niveles.get(u.lower(), "ventas")} for u in db.usuarios]
+        elif q.startswith("SELECT LOWER(usuario) AS usuario, SUM("):
+            cuenta = {}
+            for f in db.filas:
+                c = cuenta.setdefault(f["usuario"].lower(), {"usuario": f["usuario"].lower(), "en_cola": 0, "en_proceso": 0})
+                if f["estado"] == "pendiente" and self._visible(f):
+                    c["en_cola"] += 1
+                if f["estado"] == "en proceso":
+                    c["en_proceso"] += 1
+            self._res = list(cuenta.values())
         elif q.startswith("UPDATE pendientes SET estado = 'en proceso'"):
             next(f for f in db.filas if f["id"] == params[0])["estado"] = "en proceso"
         elif q.startswith("UPDATE pendientes SET estado = 'terminado'"):
@@ -95,6 +109,7 @@ class FakeDB:
     def __init__(self, filas):
         self.filas = filas
         self.usuarios = ["ana", "beto", "gerencia"]  # cuentas existentes en la tabla `usuarios`
+        self.niveles = {}  # usuarios.nivel por cuenta en minúsculas; sin dato = 'ventas'
         self.ejecutados = []
         self.commits = 0
         self.rollbacks = 0
@@ -175,14 +190,16 @@ def test_json_con_los_mismos_campos_que_api_java(mp):
     assert p["fecha"] == "2026-10-01" and p["plantillaId"] == 5 and p["recurrencia"] == "semanal"
 
 
-def test_quien_no_es_gerencia_solo_ve_las_suyas_y_no_puede_pedir_las_de_otro(mp):
-    filas = [fila(1, "ana"), fila(2, "beto"), fila(3, "ANA")]
+def test_sin_usuario_trae_las_propias_y_con_usuario_ajeno_solo_si_es_visible_para_el_equipo(mp):
+    mp.setenv("USUARIOS_GERENCIA", "gerencia,fparra")
+    filas = [fila(1, "ana"), fila(2, "beto"), fila(3, "ANA"), fila(4, "gerencia")]
     _, c = montar(mp, filas, "ana")
     assert [p["id"] for p in c.get("/pendientes").json()] == [1, 3]                  # sin ?usuario= => las propias
     assert [p["id"] for p in c.get("/pendientes?usuario=Ana").json()] == [1, 3]      # mismo usuario sin importar mayúsculas
-    assert c.get("/pendientes?usuario=beto").status_code == 403
-    assert c.get("/pendientes/estadisticas?usuario=beto").status_code == 403
-    assert c.get("/pendientes/en-proceso?usuario=beto").status_code == 403
+    assert [p["id"] for p in c.get("/pendientes?usuario=beto").json()] == [2]        # compañero de nivel ventas: se lee
+    assert c.get("/pendientes/estadisticas?usuario=beto").json()["usuario"] == "beto"
+    assert c.get("/pendientes/en-proceso?usuario=beto").status_code == 200
+    assert c.get("/pendientes?usuario=gerencia").status_code == 403                  # gerencia no es visible
 
 
 def test_gerencia_ve_todas_o_filtra_por_usuario(mp):
@@ -202,11 +219,13 @@ def test_en_proceso_puede_haber_varias_y_siguiente_da_404_con_cola_vacia(mp):
     assert c.get("/pendientes/siguiente").json()["id"] == 4
 
 
-def test_detalle_en_cualquier_estado_pero_ajeno_es_404_salvo_gerencia(mp):
-    filas = [fila(1, "ana", estado="terminado"), fila(2, "beto")]
+def test_detalle_en_cualquier_estado_pero_ajeno_solo_si_es_visible_o_gerencia(mp):
+    mp.setenv("USUARIOS_GERENCIA", "gerencia,fparra")
+    filas = [fila(1, "ana", estado="terminado"), fila(2, "beto"), fila(3, "gerencia")]
     _, c = montar(mp, filas, "ana")
     assert c.get("/pendientes/1").json()["estado"] == "terminado"
-    assert c.get("/pendientes/2").status_code == 404
+    assert c.get("/pendientes/2").status_code == 200       # compañero de nivel ventas: se lee
+    assert c.get("/pendientes/3").status_code == 404       # gerencia no se ve
     assert c.get("/pendientes/99").status_code == 404
     _, g = montar(mp, filas, "gerencia")
     assert g.get("/pendientes/2").status_code == 200
@@ -422,5 +441,100 @@ def test_sin_sesion_nada_responde():
     app.include_router(pendientes.router)
     c = TestClient(app)
     for metodo, ruta in (("get", "/pendientes"), ("post", "/pendientes/1/atender"), ("post", "/pendientes/1/terminar"),
-                         ("get", "/pendientes/estadisticas")):
+                         ("get", "/pendientes/estadisticas"), ("get", "/pendientes/equipo")):
         assert getattr(c, metodo)(ruta).status_code in (401, 403), ruta
+
+
+# ---------- ver pendientes entre compañeros (solo lectura; gerencia y developer no se ven) ----------
+
+def _equipo(mp, filas, usuario, niveles=None):
+    """Sesión de `usuario` con gerencia = gerencia,fparra; developer = lo que diga `niveles`."""
+    mp.setenv("USUARIOS_GERENCIA", "gerencia,fparra")
+    db, c = montar(mp, filas, usuario)
+    db.usuarios = ["ana", "beto", "carla", "gerencia", "fparra", "dev"]
+    db.niveles = {"dev": "developer", **(niveles or {})}
+    return db, c
+
+
+def test_equipo_lista_solo_companeros_de_nivel_ventas_con_sus_conteos(mp):
+    filas = [fila(1, "beto"), fila(2, "beto", estado="en proceso"), fila(3, "beto", estado="terminado"),
+             fila(4, "beto", visible=date(2026, 10, 25)),            # oculta: no cuenta
+             fila(5, "carla"), fila(6, "gerencia"), fila(7, "dev"), fila(8, "ana")]
+    _, c = _equipo(mp, filas, "ana")
+    r = c.get("/pendientes/equipo")      # la ruta fija no la captura /{id}
+    assert r.status_code == 200
+    assert r.json() == {"usuarios": [{"usuario": "beto", "enCola": 1, "enProceso": 1},
+                                     {"usuario": "carla", "enCola": 1, "enProceso": 0}]}   # sin ana, gerencia, fparra ni dev
+
+
+def test_equipo_incluye_a_quien_no_tiene_tareas_y_quita_a_quien_cambio_a_developer(mp):
+    _, c = _equipo(mp, [fila(1, "beto")], "ana", niveles={"carla": "developer"})
+    assert [u["usuario"] for u in c.get("/pendientes/equipo").json()["usuarios"]] == ["beto"]
+    _, c = _equipo(mp, [], "ana")
+    assert [u["usuario"] for u in c.get("/pendientes/equipo").json()["usuarios"]] == ["beto", "carla"]
+
+
+def test_ver_a_un_companero_no_trae_el_cronometro_ni_cambia_lo_que_ve_el_dueno(mp):
+    inicio = datetime(2026, 10, 19, 8, 0, 0)
+    abierta = dict(fila(1, "beto", estado="en proceso"), inicio_atencion=inicio, fin_atencion=None)
+    _, c = _equipo(mp, [abierta], "ana")
+    assert "segundosTranscurridos" not in c.get("/pendientes/en-proceso?usuario=beto").json()[0]
+    assert "segundosTranscurridos" not in c.get("/pendientes/1").json()
+    _, b = _equipo(mp, [abierta], "beto")
+    assert "segundosTranscurridos" in b.get("/pendientes/en-proceso").json()[0]      # el dueño sí lo ve
+
+
+@pytest.mark.parametrize("excluido", ["gerencia", "fparra", "dev", "inexistente"])
+def test_lecturas_de_cuentas_no_visibles_dan_403_igual_que_si_no_existieran(mp, excluido):
+    filas = [fila(1, "gerencia"), fila(2, "fparra"), fila(3, "dev")]
+    _, c = _equipo(mp, filas, "ana")
+    for ruta in ("/pendientes", "/pendientes/en-proceso", "/pendientes/siguiente", "/pendientes/estadisticas"):
+        r = c.get(f"{ruta}?usuario={excluido}")
+        assert r.status_code == 403 and r.json()["detail"] == "Los pendientes de ese usuario no están disponibles", ruta
+
+
+def test_el_nivel_se_lee_en_cada_peticion(mp):
+    db, c = _equipo(mp, [fila(1, "beto")], "ana")
+    assert c.get("/pendientes?usuario=beto").status_code == 200
+    db.niveles["beto"] = "developer"          # lo promueven: deja de verse al instante
+    assert c.get("/pendientes?usuario=beto").status_code == 403
+    assert c.get("/pendientes/1").status_code == 404
+
+
+def test_un_nivel_desconocido_o_vacio_falla_cerrado(mp):
+    db, c = _equipo(mp, [fila(1, "beto")], "ana", niveles={"beto": "algo-raro"})
+    assert c.get("/pendientes?usuario=beto").status_code == 403
+    db.niveles["beto"] = ""
+    assert c.get("/pendientes?usuario=beto").status_code == 403
+
+
+def test_un_error_de_bd_al_leer_el_nivel_no_deja_pasar(mp):
+    db, c = _equipo(mp, [fila(1, "beto")], "ana")
+    original = FakeCursor.execute
+
+    def roto(self, query, params=None):
+        if " ".join(query.split()).startswith("SELECT nombre_usuario, nivel FROM usuarios WHERE"):
+            raise pendientes.mysql.connector.Error("caída")
+        return original(self, query, params)
+
+    mp.setattr(FakeCursor, "execute", roto)
+    assert c.get("/pendientes?usuario=beto").status_code == 500
+
+
+def test_gerencia_y_developer_siguen_viendo_a_todos_sin_el_filtro_de_visibilidad(mp):
+    filas = [fila(1, "beto"), fila(2, "gerencia")]
+    _, g = _equipo(mp, filas, "gerencia")
+    assert [p["id"] for p in g.get("/pendientes?usuario=beto").json()] == [1]
+    _, d = _equipo(mp, filas, "dev")
+    mp.setattr(pendientes, "puede_ver_todo", lambda u: u == "dev")
+    assert [p["id"] for p in d.get("/pendientes?usuario=gerencia").json()] == [2]
+
+
+def test_ver_a_un_companero_es_solo_lectura_no_puede_tomar_terminar_ni_cambiar_recurrencia(mp):
+    filas = [fila(1, "beto"), fila(2, "beto", estado="en proceso")]
+    db, c = _equipo(mp, filas, "ana")
+    assert c.get("/pendientes?usuario=beto").status_code == 200
+    assert c.post("/pendientes/1/atender").status_code == 404
+    assert c.post("/pendientes/2/terminar").status_code == 404
+    assert c.post("/pendientes/1/recurrencia", json={"valor": "diaria"}).status_code == 404
+    assert [f["estado"] for f in filas] == ["pendiente", "en proceso"] and db.commits == 0

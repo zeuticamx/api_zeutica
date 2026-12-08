@@ -190,10 +190,11 @@ def test_rutas_de_una_cotizacion_cancelada_dan_409(db, ruta, cuerpo):
     assert db.updates() == [] and db.commits == 0
 
 
-def test_desmarcar_vendido_de_una_cancelada_si_se_permite(db):
+def test_desmarcar_vendido_ya_no_se_permite_ni_en_una_cancelada(db):
+    # Spec 002 R8: desmarcar siempre da 409; la vía es POST /cotizaciones/{codigo}/reabrir.
     db.cotizaciones = {"ZTC-1": cot(cancelada=1)}
     r = cliente().post("/cotizaciones/vendido", json={"codigo_cotizacion": "ZTC-1", "vendido": 0})
-    assert r.status_code == 200, r.text
+    assert r.status_code == 409 and db.updates() == [] and db.commits == 0
 
 
 def test_normalizar_motivo_y_permiso():

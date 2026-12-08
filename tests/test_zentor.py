@@ -309,9 +309,10 @@ def test_reglas_las_ve_cualquiera_y_traen_ultima_corrida(db):
 CUERPO = {"target_acos": 18, "max_clicks_without_sale": 25, "min_spend_threshold": 150, "auto_pilot": True, "version": 1}
 
 
-def test_guardar_reglas_solo_gerencia(db):
-    assert _cliente("ana").put("/mercado-ads/reglas", json=CUERPO).status_code == 403
-    assert db.commits == 0
+def test_guardar_reglas_abierto_a_cualquier_sesion(db):
+    # Decidido 2026-12-03: ya no es solo gerencia.
+    r = _cliente("ana").put("/mercado-ads/reglas", json=CUERPO)
+    assert r.status_code == 200 and db.fila["actualizado_por"] == "ana" and db.commits == 1
 
 
 def test_guardar_reglas_sube_version_y_registra_bitacora(db):
@@ -335,8 +336,9 @@ def test_guardar_reglas_invalidas_422(db, cambio):
     assert _cliente("gerencia").put("/mercado-ads/reglas", json={**CUERPO, **cambio}).status_code == 422
 
 
-def test_motor_solo_gerencia_y_valida_el_valor(db):
-    assert _cliente("ana").put("/mercado-ads/motor", json={"estado_motor": "pausa"}).status_code == 403
+def test_motor_abierto_a_cualquier_sesion_y_valida_el_valor(db):
+    assert _cliente("ana").put("/mercado-ads/motor", json={"estado_motor": "otro"}).status_code == 422
+    assert _cliente("ana").put("/mercado-ads/motor", json={"estado_motor": "pausa"}).status_code == 200
     assert _cliente("gerencia").put("/mercado-ads/motor", json={"estado_motor": "otro"}).status_code == 422
     r = _cliente("gerencia").put("/mercado-ads/motor", json={"estado_motor": "pausa"})
     assert r.status_code == 200 and r.json()["estado"] == "pausa"
@@ -349,9 +351,9 @@ def test_aplicar_pausa_un_anuncio_y_queda_en_bitacora(db, ads):
     assert "PAUSAR" in db.bitacora[-1][1]
 
 
-def test_aplicar_solo_gerencia(db, ads):
+def test_aplicar_abierto_a_cualquier_sesion(db, ads):
     r = _cliente("ana").post("/mercado-ads/acciones/aplicar", json={"item_id": "PAUSAR", "accion": "pausar"})
-    assert r.status_code == 403 and ads == []
+    assert r.status_code == 200 and ads == [("PAUSAR", "paused")]
 
 
 def test_aplicar_con_motor_en_pausa_da_409_y_no_toca_mercado_ads(db, ads):
@@ -373,9 +375,9 @@ def test_aplicar_manual_pausa_aunque_el_motor_diga_mantener(db, ads):
     assert "manual" in db.bitacora[-1][1]
 
 
-def test_aplicar_manual_solo_gerencia(db, ads):
+def test_aplicar_manual_abierto_a_cualquier_sesion(db, ads):
     r = _cliente("ana").post("/mercado-ads/acciones/aplicar", json={"item_id": "OK", "accion": "pausar", "manual": True})
-    assert r.status_code == 403 and ads == []
+    assert r.status_code == 200 and ads == [("OK", "paused")]
 
 
 def test_aplicar_manual_con_motor_en_pausa_409(db, ads):
@@ -430,9 +432,9 @@ def test_aplicar_sin_acceso_a_mercado_ads_da_503(db, monkeypatch):
     assert r.status_code == 503
 
 
-def test_evaluar_solo_gerencia_y_con_motor_en_pausa_409(db, ads):
-    assert _cliente("ana").post("/mercado-ads/evaluar").status_code == 403
+def test_evaluar_con_motor_en_pausa_409_para_cualquier_sesion(db, ads):
     db.fila["estado_motor"] = "pausa"
+    assert _cliente("ana").post("/mercado-ads/evaluar").status_code == 409
     assert _cliente("gerencia").post("/mercado-ads/evaluar").status_code == 409
 
 
