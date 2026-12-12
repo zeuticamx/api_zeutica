@@ -9,7 +9,10 @@ from servicios.ordenes_venta_logica import (
     ESTATUS_CANCELADOS,
     ESTATUS_EN_CAMINO,
     armar_orden,
+    PREFIJO_SIN_COTIZACION,
+    elegir_folio_heredado,
     escapar_like,
+    folio_desde_cotizacion,
     formato_folio,
     normalizar_folio_cotizacion,
 )
@@ -53,6 +56,12 @@ CREATE TABLE IF NOT EXISTS ordenes_venta_contador (
 _COLUMNAS_NUEVAS = (
     ("crm_interacciones", "cotizacion_codigo", "VARCHAR(100) NULL", "idx_crm_inter_cotizacion"),
     ("cotizaciones", "seguimiento_volcado", "TINYINT NULL", None),
+    # Seguimiento manual del envío (NULL = sin captura).
+    ("ordenes_venta", "seguimiento_envio", "VARCHAR(20) NULL", None),
+    ("ordenes_venta", "seguimiento_envio_detalle", "VARCHAR(255) NULL", None),
+    ("ordenes_venta", "seguimiento_envio_por", "VARCHAR(100) NULL", None),
+    ("ordenes_venta", "seguimiento_envio_fecha", "DATETIME NULL", None),
+    ("ordenes_venta", "seguimiento_envio_version", "INT NOT NULL DEFAULT 1", None),
 )
 
 
@@ -93,9 +102,10 @@ def asegurar_tablas_ordenes():
         conn.close()
 
 
-def siguiente_folio(cursor) -> str:
-    """Toma el siguiente folio `OV-NNNN`. Debe correr dentro de la transacción que inserta la
-    orden: el FOR UPDATE retiene el contador hasta el commit y un rollback deshace el incremento."""
+def siguiente_folio(cursor, prefijo: str = "OV-") -> str:
+    """Toma el siguiente folio del contador (`OV-NNNN`; `OV-M-NNNN` con prefijo). Debe correr dentro
+    de la transacción que inserta la orden: el FOR UPDATE retiene el contador hasta el commit y un
+    rollback deshace el incremento."""
     cursor.execute("SELECT ultimo FROM ordenes_venta_contador WHERE id = 1 FOR UPDATE")
     fila = cursor.fetchone()
     if fila is None:
@@ -103,7 +113,20 @@ def siguiente_folio(cursor) -> str:
     ultimo = fila["ultimo"] if isinstance(fila, dict) else fila[0]
     nuevo = int(ultimo) + 1
     cursor.execute("UPDATE ordenes_venta_contador SET ultimo = %s WHERE id = 1", (nuevo,))
-    return formato_folio(nuevo)
+    return formato_folio(nuevo, prefijo)
+
+
+def folio_para_orden(cursor, codigo) -> str:
+    """Folio de una orden nueva. Con cotización `ZTC-N` hereda `OV-N` (si ya hay una orden con ese
+    folio, `OV-N-2`, `OV-N-3`…; el FOR UPDATE ve las existentes y el UNIQUE de `folio` es la red).
+    Sin cotización, o con un código que no es `ZTC-<dígitos>`, usa el contador con prefijo `OV-M-`."""
+    base = folio_desde_cotizacion(codigo)
+    if base is None:
+        return siguiente_folio(cursor, PREFIJO_SIN_COTIZACION)
+    cursor.execute("SELECT folio FROM ordenes_venta WHERE folio = %s OR folio LIKE %s FOR UPDATE",
+                   (base, base + "-%"))
+    ocupados = [f["folio"] if isinstance(f, dict) else f[0] for f in cursor.fetchall()]
+    return elegir_folio_heredado(base, ocupados)
 
 
 def crear_orden(cursor, id_ventas, cotizacion, flete, usuario, ahora) -> str:
@@ -118,7 +141,7 @@ def crear_orden(cursor, id_ventas, cotizacion, flete, usuario, ahora) -> str:
     cancelada = bool(cotizacion and cotizacion.get("cancelada"))
     viva = codigo if codigo and not cancelada else None
     flete_guardado = None if (cancelada or flete is None) else flete
-    folio = siguiente_folio(cursor)
+    folio = folio_para_orden(cursor, codigo)
     cursor.execute(
         "INSERT INTO ordenes_venta (folio, id_ventas, cotizacion_codigo, cotizacion_viva, flete_cotizado, "
         "historica, creada_por, fecha_creada) VALUES (%s, %s, %s, %s, %s, 0, %s, %s)",
@@ -268,7 +291,8 @@ def datos_relacionados(cursor, ordenes) -> dict:
             guias.setdefault(normalizar_folio_cotizacion(g["codigo_cotizacion"]), []).append(g)
         cursor.execute(
             "SELECT c.codigo_cotizacion, COALESCE(c.cancelada, 0) AS cancelada, COALESCE(c.vendido, 0) AS vendido, "
-            "c.relacion_factura, c.metodo_pago, c.fecha_pago FROM cotizaciones c "
+            "c.relacion_factura, c.metodo_pago, c.fecha_pago, c.total, "
+            "(c.firma_envio IS NOT NULL AND c.firma_envio <> '') AS firmada FROM cotizaciones c "
             f"WHERE c.codigo_cotizacion IN ({_marcas(len(codigos))})",
             tuple(codigos),
         )
@@ -307,6 +331,60 @@ def guardar_marca(cursor, folio, campo, marca: dict) -> None:
         f"UPDATE ordenes_venta SET {c_valor} = %s, {c_por} = %s, {c_fecha} = %s WHERE folio = %s",
         (1 if marca["valor"] else 0, marca["por"], marca["fecha"], folio),
     )
+
+
+def guardar_seguimiento_envio(cursor, folio, plan: dict) -> None:
+    """Guarda el seguimiento manual y sube la versión (chequeo optimista en el router)."""
+    cursor.execute(
+        "UPDATE ordenes_venta SET seguimiento_envio = %s, seguimiento_envio_detalle = %s, "
+        "seguimiento_envio_por = %s, seguimiento_envio_fecha = %s, "
+        "seguimiento_envio_version = COALESCE(seguimiento_envio_version, 1) + 1 WHERE folio = %s",
+        (plan["valor"], plan["detalle"], plan["por"], plan["fecha"], folio),
+    )
+
+
+def bloquear_cotizacion(cursor, codigo):
+    """Fila de la cotización citada con `FOR UPDATE` (o None). Se pide ANTES de bloquear la orden:
+    es el mismo orden que usa «reabrir» (cotización y luego órdenes), para no provocar deadlocks."""
+    cursor.execute(
+        "SELECT c.codigo_cotizacion, COALESCE(c.cancelada, 0) AS cancelada, c.relacion_factura, "
+        "c.metodo_pago, c.fecha_pago FROM cotizaciones c WHERE c.codigo_cotizacion = %s FOR UPDATE",
+        (codigo,),
+    )
+    filas = cursor.fetchall()
+    return filas[0] if filas else None
+
+
+def guardar_factura(cursor, id_ventas, plan: dict, codigo_cotizacion) -> None:
+    """Escribe la factura en TODAS las partidas de la venta (la orden es la unidad) y, si el plan lo pide,
+    en la cotización. Sin factura quita la relación en ambos lados."""
+    llave = str(id_ventas).strip()
+    if plan["factura"]:
+        cursor.execute(
+            "UPDATE ventasRegistro SET facturada = 1, factura = %s WHERE TRIM(CAST(id_ventas AS CHAR)) = %s",
+            (plan["factura"], llave),
+        )
+    else:
+        cursor.execute(
+            "UPDATE ventasRegistro SET facturada = 0, factura = NULL WHERE TRIM(CAST(id_ventas AS CHAR)) = %s",
+            (llave,),
+        )
+    if plan["toca_cotizacion"]:
+        cursor.execute(
+            "UPDATE cotizaciones SET relacion_factura = %s, metodo_pago = %s, fecha_pago = %s WHERE codigo_cotizacion = %s",
+            (plan["factura"], plan["metodo_pago"], plan["fecha_pago"], codigo_cotizacion),
+        )
+
+
+def firma_de_cotizacion(cursor, codigo):
+    """Firma (base64) de la cotización, o None."""
+    cursor.execute("SELECT c.firma_envio FROM cotizaciones c WHERE c.codigo_cotizacion = %s", (codigo,))
+    filas = cursor.fetchall()
+    if not filas:
+        return None
+    fila = filas[0]
+    valor = fila["firma_envio"] if isinstance(fila, dict) else fila[0]
+    return valor or None
 
 
 def liberar_cotizacion_viva(cursor, codigo) -> None:

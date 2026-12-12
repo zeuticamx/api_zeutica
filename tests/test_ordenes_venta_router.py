@@ -85,6 +85,29 @@ class FakeCursor:
             self._filas = [g for g in self.db.guias if _norm(g["codigo_cotizacion"]) in params]
         elif q.startswith("SELECT c.codigo_cotizacion"):
             self._filas = [c for c in self.db.cotizaciones if _norm(c["codigo_cotizacion"]) in params]
+        elif q.startswith("UPDATE ventasRegistro SET facturada"):
+            marcar = q.startswith("UPDATE ventasRegistro SET facturada = 1")
+            llave = params[-1]
+            for p in self.db.partidas:
+                if str(p["id_ventas"]).strip() == llave:
+                    p["facturada"], p["factura"] = (1, params[0]) if marcar else (0, None)
+                    self.rowcount += 1
+        elif q.startswith("UPDATE cotizaciones SET relacion_factura"):
+            rel, metodo, fecha, codigo = params
+            for c in self.db.cotizaciones:
+                if _norm(c["codigo_cotizacion"]) == codigo:
+                    c.update(relacion_factura=rel, metodo_pago=metodo, fecha_pago=fecha)
+                    self.rowcount += 1
+        elif q.startswith("SELECT c.firma_envio"):
+            self._filas = [{"firma_envio": c.get("firma_envio")} for c in self.db.cotizaciones
+                           if _norm(c["codigo_cotizacion"]) == params[0]]
+        elif q.startswith("UPDATE ordenes_venta SET seguimiento_envio"):
+            valor, detalle, por, fecha, folio = params
+            o = next(x for x in self.db.ordenes if x["folio"] == folio)
+            o.update(seguimiento_envio=valor, seguimiento_envio_detalle=detalle, seguimiento_envio_por=por,
+                     seguimiento_envio_fecha=fecha,
+                     seguimiento_envio_version=int(o.get("seguimiento_envio_version") or 1) + 1)
+            self.rowcount = 1
         elif q.startswith("UPDATE ordenes_venta SET"):
             valor, por, fecha, folio = params
             campo = q.split("SET ")[1].split(" =")[0]
@@ -151,6 +174,7 @@ class FakeDB:
 
 
 bitacora = []
+avisos = []
 
 
 @pytest.fixture
@@ -160,6 +184,17 @@ def db(monkeypatch):
     monkeypatch.setattr(ordenes_venta.mov_reg, "registrar_movimiento", lambda *a, **k: bitacora.append(a))
     monkeypatch.setattr(ordenes_venta, "nivel_usuario", lambda u: "developer" if u == "dev" else "ventas")
     monkeypatch.setattr(ordenes_venta, "ahora_mx", lambda: datetime(2026, 5, 5, 12, 0))
+    avisos.clear()
+
+    async def _tg(msg):
+        avisos.append(("telegram", msg))
+
+    async def _notif(*a, **k):
+        avisos.append(("campana", a))
+
+    monkeypatch.setattr(ordenes_venta, "send_telegram_alert", _tg)
+    from servicios import notificaciones_service
+    monkeypatch.setattr(notificaciones_service, "crear_y_notificar_todos", _notif)
     bitacora.clear()
     return base
 
@@ -455,3 +490,200 @@ def test_developer_si_puede_leer(db):
 def test_valor_invalido_422(db, cuerpo):
     db.orden(1); db.partida("1001")
     assert cliente().patch("/ordenes-venta/OV-0001/entregada-mostrador", json=cuerpo).status_code == 422
+
+
+# ---------- Seguimiento manual del envío ----------
+
+def _seg(valor, **extra):
+    return {"valor": valor, **extra}
+
+
+def test_seguimiento_se_guarda_y_queda_en_bitacora(db):
+    db.orden(1); db.partida("1001")
+    r = cliente("ana").patch("/ordenes-venta/OV-0001/seguimiento", json=_seg("en transito"))
+    assert r.status_code == 200
+    seg = r.json()["seguimiento_envio"]
+    assert seg["valor"] == "EN_TRANSITO" and seg["por"] == "ana" and seg["version"] == 2
+    assert db.commits == 1 and len(bitacora) == 1 and "En tránsito" in bitacora[0][1]
+
+
+def test_orden_sin_captura_se_muestra_sin_envio(db):
+    db.orden(1); db.partida("1001")
+    seg = cliente().get("/ordenes-venta/OV-0001").json()["seguimiento_envio"]
+    assert seg["valor"] is None and seg["texto"] == "Sin envío" and seg["por"] is None
+
+
+def test_seguimiento_otros_exige_detalle_y_otro_valor_lo_descarta(db):
+    db.orden(1); db.partida("1001")
+    c = cliente()
+    assert c.patch("/ordenes-venta/OV-0001/seguimiento", json=_seg("OTROS")).status_code == 422
+    assert c.patch("/ordenes-venta/OV-0001/seguimiento", json=_seg("OTROS", detalle="  ")).status_code == 422
+    assert c.patch("/ordenes-venta/OV-0001/seguimiento", json=_seg("OTROS", detalle="x" * 256)).status_code == 422
+    ok = c.patch("/ordenes-venta/OV-0001/seguimiento", json=_seg("OTROS", detalle=" Recoge mañana "))
+    assert ok.status_code == 200 and ok.json()["seguimiento_envio"]["detalle"] == "Recoge mañana"
+    ent = c.patch("/ordenes-venta/OV-0001/seguimiento", json=_seg("ENTREGADO", detalle="ignorado"))
+    assert ent.json()["seguimiento_envio"]["detalle"] is None
+
+
+@pytest.mark.parametrize("cuerpo", [{}, {"valor": "LLAMAR"}, {"valor": None}, {"valor": ""}])
+def test_seguimiento_valor_invalido_422(db, cuerpo):
+    db.orden(1); db.partida("1001")
+    assert cliente().patch("/ordenes-venta/OV-0001/seguimiento", json=cuerpo).status_code == 422
+    assert db.updates() == []
+
+
+def test_seguimiento_idempotente_no_escribe(db):
+    db.orden(1, seguimiento_envio="ENTREGADO"); db.partida("1001")
+    r = cliente().patch("/ordenes-venta/OV-0001/seguimiento", json=_seg("ENTREGADO"))
+    assert r.status_code == 200 and db.updates() == [] and db.commits == 0 and bitacora == []
+
+
+def test_seguimiento_version_vieja_409(db):
+    db.orden(1, seguimiento_envio="POR_DESPACHAR", seguimiento_envio_version=3); db.partida("1001")
+    c = cliente()
+    assert c.patch("/ordenes-venta/OV-0001/seguimiento", json=_seg("ENTREGADO", version=2)).status_code == 409
+    assert db.updates() == []
+    assert c.patch("/ordenes-venta/OV-0001/seguimiento", json=_seg("ENTREGADO", version=3)).status_code == 200
+    # sin version no se valida (último en guardar gana)
+    assert c.patch("/ordenes-venta/OV-0001/seguimiento", json=_seg("EN_TRANSITO")).status_code == 200
+
+
+def test_seguimiento_cancelada_409_developer_403_y_404(db):
+    db.orden(1); db.partida("1001", estatus="cancelada")
+    assert cliente().patch("/ordenes-venta/OV-0001/seguimiento", json=_seg("ENTREGADO")).status_code == 409
+    db.orden(2); db.partida("1002")
+    assert cliente("dev").patch("/ordenes-venta/OV-0002/seguimiento", json=_seg("ENTREGADO")).status_code == 403
+    assert cliente().patch("/ordenes-venta/OV-9999/seguimiento", json=_seg("ENTREGADO")).status_code == 404
+    assert db.updates() == []
+
+
+def test_seguimiento_no_cambia_los_filtros_automaticos(db):
+    db.orden(1); db.partida("1001")
+    cliente().patch("/ordenes-venta/OV-0001/seguimiento", json=_seg("ENTREGADO"))
+    assert cliente().get("/ordenes-venta?filtro=por_despachar").json()["total"] == 1
+
+
+# ---------- Relacionar factura desde la orden ----------
+
+def _cot(codigo="ZTC-1", **extra):
+    c = {"codigo_cotizacion": codigo, "cancelada": 0, "vendido": 1, "relacion_factura": None,
+         "metodo_pago": None, "fecha_pago": None, "total": 1160.0, "firma_envio": None}
+    c.update(extra)
+    return c
+
+
+def _fac(folio="OV-0001", **cuerpo):
+    cuerpo.setdefault("factura", "F-100")
+    return cliente("ana").patch(f"/ordenes-venta/{folio}/factura", json=cuerpo)
+
+
+def test_relacionar_factura_marca_partidas_y_cotizacion(db):
+    db.orden(1, cot="ZTC-1"); db.partida("1001", facturable=1); db.partida("1001", facturable=1, sku="SKU2")
+    db.cotizaciones.append(_cot())
+    r = _fac(factura=" F-100 ", metodo_pago="PUE", fecha_pago="2026-05-04")
+    assert r.status_code == 200, r.text
+    d = r.json()
+    assert d["factura"]["folio"] == "F-100" and d["factura"]["facturada"] is True
+    assert [p["factura"] for p in db.partidas] == ["F-100", "F-100"]
+    assert db.cotizaciones[0]["relacion_factura"] == "F-100" and db.cotizaciones[0]["metodo_pago"] == "PUE"
+    assert d["factura_cotizacion"]["fecha_pago"].startswith("2026-05-04")
+    assert db.commits == 1 and "F-100" in bitacora[0][1] and "OV-0001" in bitacora[0][1] and bitacora[0][2] == "Ventas"
+    assert [a[0] for a in avisos] == ["telegram", "campana"]
+    assert "ZTC-1" in avisos[0][1] and "F-100" in avisos[0][1]
+
+
+def test_orden_sin_cotizacion_solo_marca_partidas(db):
+    db.orden(1); db.partida("1001", facturable=1)
+    r = _fac(metodo_pago="PUE")
+    assert r.status_code == 200 and db.partidas[0]["factura"] == "F-100"
+    assert not [q for q, _ in db.updates() if q.startswith("UPDATE cotizaciones")]
+    assert "ZTC" not in avisos[0][1]
+
+
+def test_quitar_factura_limpia_partidas_cotizacion_y_baja_factura_enviada(db):
+    db.orden(1, cot="ZTC-1", factura_enviada=1, factura_enviada_por="beto", factura_enviada_fecha=datetime(2026, 1, 1))
+    db.partida("1001", facturable=1, facturada=1, factura="F-9")
+    db.cotizaciones.append(_cot(relacion_factura="F-9", metodo_pago="PUE", fecha_pago=datetime(2026, 2, 2)))
+    r = _fac(factura=None)
+    assert r.status_code == 200, r.text
+    assert db.partidas[0]["factura"] is None and not db.partidas[0]["facturada"]
+    assert db.cotizaciones[0]["relacion_factura"] is None and db.cotizaciones[0]["metodo_pago"] is None
+    assert r.json()["factura"]["enviada_cliente"] is False
+    assert "Quitó" in bitacora[0][1] and avisos == []
+    # vuelve a «Por facturar»
+    assert cliente().get("/ordenes-venta?filtro=por_facturar").json()["total"] == 1
+
+
+def test_sin_factura_descarta_metodo_y_fecha(db):
+    db.orden(1, cot="ZTC-1"); db.partida("1001", facturada=1, factura="F-9")
+    db.cotizaciones.append(_cot(relacion_factura="F-9"))
+    assert _fac(factura="  ", metodo_pago="PUE", fecha_pago="2026-01-01").status_code == 200
+    assert db.cotizaciones[0]["metodo_pago"] is None and db.cotizaciones[0]["fecha_pago"] is None
+
+
+def test_factura_idempotente_no_escribe_ni_avisa(db):
+    db.orden(1, cot="ZTC-1"); db.partida("1001", facturable=1, facturada=1, factura="F-100")
+    db.cotizaciones.append(_cot(relacion_factura="F-100", metodo_pago="PUE", fecha_pago=datetime(2026, 5, 4)))
+    r = _fac(metodo_pago="PUE", fecha_pago="2026-05-04")
+    assert r.status_code == 200 and db.updates() == [] and db.commits == 0 and bitacora == [] and avisos == []
+
+
+def test_cambiar_solo_metodo_actualiza_la_cotizacion(db):
+    db.orden(1, cot="ZTC-1"); db.partida("1001", facturada=1, factura="F-100")
+    db.cotizaciones.append(_cot(relacion_factura="F-100", metodo_pago="PUE"))
+    assert _fac(metodo_pago="PPD").status_code == 200
+    assert db.cotizaciones[0]["metodo_pago"] == "PPD" and db.commits == 1
+
+
+def test_orden_no_principal_no_toca_la_cotizacion(db):
+    db.orden(1, id_ventas="1001", cot="ZTC-1"); db.partida("1001")
+    db.orden(2, id_ventas="1002", cot="ZTC-1"); db.partida("1002")   # OV-2 es la principal
+    db.cotizaciones.append(_cot())
+    assert _fac("OV-0001").status_code == 200
+    assert db.partidas[0]["factura"] == "F-100" and db.cotizaciones[0]["relacion_factura"] is None
+    assert _fac("OV-0002", factura="F-200").status_code == 200
+    assert db.cotizaciones[0]["relacion_factura"] == "F-200"
+
+
+def test_cotizacion_cancelada_no_se_toca_pero_la_orden_si_se_factura(db):
+    db.orden(1, cot="ZTC-1"); db.partida("1001")
+    db.cotizaciones.append(_cot(cancelada=1))
+    assert _fac().status_code == 200
+    assert db.partidas[0]["factura"] == "F-100" and db.cotizaciones[0]["relacion_factura"] is None
+
+
+def test_factura_orden_cancelada_409_developer_403_y_404(db):
+    db.orden(1); db.partida("1001", estatus="cancelada")
+    assert _fac().status_code == 409
+    db.orden(2); db.partida("1002")
+    assert cliente("dev").patch("/ordenes-venta/OV-0002/factura", json={"factura": "F-1"}).status_code == 403
+    assert _fac("OV-9999").status_code == 404
+    assert db.updates() == [] and db.commits == 0
+
+
+@pytest.mark.parametrize("cuerpo", [
+    {}, {"factura": "x" * 101}, {"factura": "F-1", "metodo_pago": "m" * 101},
+    {"factura": "F-1", "fecha_pago": "04/05/2026"}, {"factura": "F-1", "fecha_pago": "mañana"},
+])
+def test_factura_cuerpo_invalido_422(db, cuerpo):
+    db.orden(1); db.partida("1001")
+    assert cliente().patch("/ordenes-venta/OV-0001/factura", json=cuerpo).status_code == 422
+    assert db.updates() == []
+
+
+def test_detalle_trae_datos_de_cotizacion_para_firma_y_complemento(db):
+    db.orden(1, cot="ZTC-1"); db.partida("1001")
+    db.cotizaciones.append(_cot(firmada=1))
+    d = cliente().get("/ordenes-venta/OV-0001").json()
+    assert d["cotizacion_datos"] == {"total": 1160.0, "firmada": True}
+    db.orden(2); db.partida("1002")
+    assert cliente().get("/ordenes-venta/OV-0002").json()["cotizacion_datos"] is None
+
+
+def test_firma_de_la_orden(db):
+    db.orden(1, cot="ZTC-1"); db.partida("1001")
+    db.cotizaciones.append(_cot(firma_envio="AAAA"))
+    assert cliente().get("/ordenes-venta/OV-0001/firma").json() == {"codigo": "ZTC-1", "firma_base64": "AAAA"}
+    db.orden(2); db.partida("1002")
+    assert cliente().get("/ordenes-venta/OV-0002/firma").json() == {"codigo": None, "firma_base64": None}
+    assert cliente().get("/ordenes-venta/OV-9999/firma").status_code == 404

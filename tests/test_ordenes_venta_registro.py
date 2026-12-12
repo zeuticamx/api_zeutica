@@ -21,16 +21,46 @@ def test_una_venta_de_varias_partidas_crea_una_sola_orden(client, db):
     db.stock = dict(STOCK)
     r = _post(client)
     assert r.status_code == 200, r.text
-    assert r.json()["orden"] == {"folio": "OV-0001"}
+    assert r.json()["orden"] == {"folio": "OV-M-0001"}
     (orden,) = db.ordenes
-    assert orden["folio"] == "OV-0001" and orden["id_ventas"] == "1234567890" and orden["creada_por"] == "tester"
+    assert orden["folio"] == "OV-M-0001" and orden["id_ventas"] == "1234567890" and orden["creada_por"] == "tester"
     assert orden["cotizacion_codigo"] is None and orden["cotizacion_viva"] is None and orden["flete_cotizado"] is None
 
 
 def test_los_folios_son_consecutivos(client, db):
     db.stock = {"A-001": 10, "B-002": 10}
-    assert _post(client, id_venta=1).json()["orden"]["folio"] == "OV-0001"
-    assert _post(client, id_venta=2).json()["orden"]["folio"] == "OV-0002"
+    assert _post(client, id_venta=1).json()["orden"]["folio"] == "OV-M-0001"
+    assert _post(client, id_venta=2).json()["orden"]["folio"] == "OV-M-0002"
+
+
+def test_la_orden_hereda_el_numero_de_la_cotizacion(client, db):
+    db.stock = dict(STOCK)
+    db.cotizaciones = {"ZTC-422": None}
+    r = _post(client, cotizacion="ZTC-422")
+    assert r.status_code == 200, r.text
+    assert r.json()["orden"] == {"folio": "OV-422"}
+    assert db.ordenes[0]["folio"] == "OV-422" and db.contador == 0  # no gasta el contador
+
+
+def test_la_orden_hereda_los_ceros_de_la_cotizacion(client, db):
+    db.stock = dict(STOCK)
+    db.cotizaciones = {"ZTC-007": None}
+    assert _post(client, cotizacion="ZTC-007").json()["orden"]["folio"] == "OV-007"
+
+
+def test_cotizacion_cancelada_tambien_hereda_el_numero(client, db):
+    db.stock = dict(STOCK)
+    db.cotizaciones, db.canceladas = {"ZTC-9": None}, {"ZTC-9"}
+    assert _post(client, cotizacion="ZTC-9").json()["orden"]["folio"] == "OV-9"
+
+
+def test_segunda_orden_sobre_la_misma_cotizacion_lleva_sufijo(client, db):
+    # La cotización ya no está viva (p. ej. reabierta): la segunda orden toma OV-9-2.
+    db.stock = {"A-001": 10, "B-002": 10}
+    db.cotizaciones, db.canceladas = {"ZTC-9": None}, {"ZTC-9"}
+    assert _post(client, id_venta=1, cotizacion="ZTC-9").json()["orden"]["folio"] == "OV-9"
+    assert _post(client, id_venta=2, cotizacion="ZTC-9").json()["orden"]["folio"] == "OV-9-2"
+    assert _post(client, id_venta=3, cotizacion="ZTC-9").json()["orden"]["folio"] == "OV-9-3"
 
 
 def test_con_cotizacion_guarda_folio_viva_y_flete_y_la_marca_vendida(client, db):
@@ -105,7 +135,7 @@ def test_doble_clic_da_409_con_el_folio_y_sin_segundo_aviso(client, db):
     assert _post(client).status_code == 200
     r = _post(client)
     assert r.status_code == 409
-    assert r.json()["detail"] == "La venta '1234567890' ya fue registrada previamente (Orden OV-0001)"
+    assert r.json()["detail"] == "La venta '1234567890' ya fue registrada previamente (Orden OV-M-0001)"
     assert len(db.ordenes) == 1
     assert notificaciones_service.crear_y_notificar_todos.await_count == 1
     assert ventas.send_telegram_alert.call_count == 1
@@ -131,7 +161,7 @@ def test_la_cotizacion_se_bloquea_antes_que_los_skus_y_la_orden_va_al_final(clie
     assert pos("SELECT id FROM ventasRegistro") < pos("SELECT relacion_factura") < pos("SELECT stock_bodega")
     assert pos("SELECT relacion_factura") < pos("INSERT INTO ventasRegistro") < pos("UPDATE productos SET stock_bodega")
     assert pos("UPDATE productos SET stock_bodega") < pos("UPDATE cotizaciones SET vendido") \
-        < pos("SELECT ultimo FROM ordenes_venta_contador") < pos("INSERT INTO ordenes_venta")
+        < pos("SELECT folio FROM ordenes_venta WHERE folio") < pos("INSERT INTO ordenes_venta")
     assert q[pos("SELECT relacion_factura")].endswith("FOR UPDATE")
     assert db.commits == 1
 
@@ -174,4 +204,4 @@ def test_la_bitacora_registra_la_orden_despues_del_commit(client, db, monkeypatc
     registros = []
     monkeypatch.setattr(ventas.mov_reg, "registrar_movimiento", lambda u, a, s: registros.append((u, a, s)))
     _post(client)
-    assert ("tester", "Creó orden OV-0001 (venta '1234567890')", "Ventas") in registros
+    assert ("tester", "Creó orden OV-M-0001 (venta '1234567890')", "Ventas") in registros

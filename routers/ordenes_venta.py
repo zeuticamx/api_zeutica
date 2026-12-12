@@ -1,14 +1,17 @@
 # Órdenes de venta (spec 002, T5): consulta y marcas manuales. La orden la crea POST /ventas/registrar.
 # Lecturas: cualquier sesión. Marcas: cualquier sesión salvo developer (solo lectura, misma regla que
 # puede_operar_cliente del CRM). Usuario de la bitácora = token.
+import html
 import os
+from typing import Optional
 
 import mysql.connector
 from dotenv import load_dotenv
-from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, StrictBool
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
+from pydantic import BaseModel, Field, StrictBool, StrictInt
 
 from servicios import mov_reg
+from servicios.telegram.notificacion import send_telegram_alert
 from servicios import ordenes_venta_db as db
 from servicios import ordenes_venta_logica as logica
 from servicios.errores_db import detalle_error_db
@@ -141,6 +144,163 @@ def _aplicar_marca(folio: str, campo: str, nombre: str, valor: bool, usuario: st
 @router.patch("/ordenes-venta/{folio}/factura-enviada")
 def factura_enviada(folio: str, datos: Marca, usuario: str = Depends(usuario_autenticado)):
     return _aplicar_marca(folio, "factura_enviada", "Factura enviada al cliente", datos.valor, usuario)
+
+
+class SeguimientoEnvio(BaseModel):
+    valor: str
+    detalle: Optional[str] = None
+    version: Optional[StrictInt] = None
+
+
+@router.patch("/ordenes-venta/{folio}/seguimiento")
+def seguimiento_envio(folio: str, datos: SeguimientoEnvio, usuario: str = Depends(usuario_autenticado)):
+    """Seguimiento manual del envío (etiqueta; no cambia los filtros automáticos). Misma regla que las marcas:
+    developer 403, orden cancelada 409, idempotente. `version` opcional: si no coincide, 409."""
+    valor, detalle = _a_422(logica.validar_seguimiento_envio, datos.valor, datos.detalle)
+    if nivel_usuario(usuario) == NIVEL_DEVELOPER:
+        raise HTTPException(status_code=403, detail="Developer solo puede consultar; no puede cambiar órdenes de venta")
+    conn = get_db_connection()
+    cursor = conn.cursor(dictionary=True)
+    try:
+        orden = db.obtener_orden(cursor, folio, bloquear=True)
+        if orden is None:
+            conn.rollback()
+            raise HTTPException(status_code=404, detail="La orden de venta no existe")
+        folio = orden["folio"]
+        partidas = db.datos_relacionados(cursor, [orden])["partidas"].get(str(orden["id_ventas"]).strip(), [])
+        if logica.estado_orden(p.get("estatus") for p in partidas) != "activa":
+            conn.rollback()
+            raise HTTPException(status_code=409, detail=f"La orden {folio} está cancelada; no se puede modificar")
+        if datos.version is not None and datos.version != int(orden.get("seguimiento_envio_version") or 1):
+            conn.rollback()
+            raise HTTPException(status_code=409, detail="Alguien modificó el seguimiento antes que tú; recarga la orden")
+        plan = logica.plan_seguimiento_envio(
+            orden.get("seguimiento_envio"), orden.get("seguimiento_envio_detalle"), valor, detalle, usuario, ahora_mx())
+        if plan is not None:
+            db.guardar_seguimiento_envio(cursor, folio, plan)
+            conn.commit()
+            texto = logica.seguimiento_envio_de({"seguimiento_envio": valor, "seguimiento_envio_detalle": detalle})["texto"]
+            extra = f": {detalle}" if detalle else ""
+            mov_reg.registrar_movimiento(
+                usuario, f"Cambió el seguimiento del envío de la orden {folio} a «{texto}»{extra}", "Ventas")
+        else:
+            conn.rollback()
+        actual = db.obtener_orden(cursor, folio)
+        return db.armar_ordenes(cursor, [actual], detalle=True)[0]
+    except mysql.connector.Error as err:
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=detalle_error_db(err, "Error de base de datos al actualizar el seguimiento"))
+    finally:
+        cursor.close()
+        conn.close()
+
+
+class FacturaOrden(BaseModel):
+    # `factura` es obligatoria en el cuerpo (null o vacía = quitar la relación): un `{}` no debe borrar nada.
+    factura: Optional[str] = Field(...)
+    metodo_pago: Optional[str] = None
+    fecha_pago: Optional[str] = None
+
+
+async def _avisar_factura(folio: str, factura: str, codigo, metodo, fecha, usuario: str, partidas: int):
+    """Telegram + campana, después del commit; un fallo aquí no afecta lo ya guardado."""
+    try:
+        mensaje = (
+            f"🧾 <b>Factura vinculada a orden de venta</b>\n\n"
+            f"• <b>Orden:</b> <code>{html.escape(folio)}</code>\n"
+            f"• <b>Factura:</b> {html.escape(factura)}\n"
+            + (f"• <b>Cotización:</b> <code>{html.escape(str(codigo))}</code>\n" if codigo else "")
+            + f"• <b>Método de pago:</b> {html.escape(str(metodo or '—'))}\n"
+            f"• <b>Fecha de pago:</b> {html.escape(str(fecha or '—'))}\n"
+            f"• <b>Usuario:</b> {html.escape(usuario)}\n"
+            f"• <b>Partidas marcadas facturadas:</b> {partidas}"
+        )
+        await send_telegram_alert(mensaje)
+    except Exception as err:
+        print(f"Factura {factura} vinculada a {folio}, pero falló el aviso de Telegram: {err}")
+    try:
+        from servicios import notificaciones_service
+        await notificaciones_service.crear_y_notificar_todos(
+            f"Factura {factura} vinculada",
+            f"Orden {folio} vinculada a la factura {factura} por {usuario}.",
+            "info")
+    except Exception as err:
+        print(f"Factura {factura} vinculada a {folio}, pero falló persistir la notificación: {err}")
+
+
+@router.patch("/ordenes-venta/{folio}/factura")
+def relacionar_factura(folio: str, datos: FacturaOrden, tareas: BackgroundTasks,
+                       usuario: str = Depends(usuario_autenticado)):
+    """Relaciona (o quita) la factura de la orden: marca todas las partidas de la venta y, si es la orden
+    principal de una cotización no cancelada, copia factura/método/fecha a la cotización. Misma regla que las
+    marcas: developer 403, orden cancelada 409, 404, idempotente. Sin factura se quita; y se baja la marca
+    «Factura enviada» (ya no hay factura que enviar)."""
+    factura, metodo, fecha = _a_422(logica.validar_factura, datos.factura, datos.metodo_pago, datos.fecha_pago)
+    if nivel_usuario(usuario) == NIVEL_DEVELOPER:
+        raise HTTPException(status_code=403, detail="Developer solo puede consultar; no puede cambiar órdenes de venta")
+    conn = get_db_connection()
+    cursor = conn.cursor(dictionary=True)
+    try:
+        previa = db.obtener_orden(cursor, folio)
+        if previa is None:
+            raise HTTPException(status_code=404, detail="La orden de venta no existe")
+        codigo = previa.get("cotizacion_codigo")
+        # Orden de bloqueo: cotización primero y luego la orden (igual que «reabrir»).
+        cot = db.bloquear_cotizacion(cursor, codigo) if codigo else None
+        orden = db.obtener_orden(cursor, folio, bloquear=True)
+        if orden is None:
+            conn.rollback()
+            raise HTTPException(status_code=404, detail="La orden de venta no existe")
+        folio = orden["folio"]
+        partidas = db.datos_relacionados(cursor, [orden])["partidas"].get(str(orden["id_ventas"]).strip(), [])
+        if logica.estado_orden(p.get("estatus") for p in partidas) != "activa":
+            conn.rollback()
+            raise HTTPException(status_code=409, detail=f"La orden {folio} está cancelada; no se puede modificar")
+        es_principal = False
+        if cot is not None and not cot.get("cancelada"):
+            hermanas = db.armar_ordenes(cursor, db.ordenes_de_cotizacion(cursor, codigo))
+            principal = logica.orden_principal(hermanas)
+            es_principal = bool(principal) and principal.get("folio") == folio
+        plan = logica.plan_factura(partidas, factura, metodo, fecha, cot, es_principal, orden.get("factura_enviada"))
+        if plan is not None:
+            db.guardar_factura(cursor, orden["id_ventas"], plan, codigo)
+            if plan["bajar_enviada"]:
+                db.guardar_marca(cursor, folio, "factura_enviada", logica.plan_marca(True, False, usuario, ahora_mx()))
+            conn.commit()
+            if factura:
+                mov_reg.registrar_movimiento(usuario, f"Vinculó la factura {factura} a la orden {folio}", "Ventas")
+                tareas.add_task(_avisar_factura, folio, factura, codigo if plan["toca_cotizacion"] else None,
+                                metodo, fecha, usuario, len(partidas))
+            else:
+                mov_reg.registrar_movimiento(usuario, f"Quitó la factura de la orden {folio}", "Ventas")
+        else:
+            conn.rollback()  # libera los candados sin cambios
+        actual = db.obtener_orden(cursor, folio)
+        return db.armar_ordenes(cursor, [actual], detalle=True)[0]
+    except mysql.connector.Error as err:
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=detalle_error_db(err, "Error de base de datos al relacionar la factura"))
+    finally:
+        cursor.close()
+        conn.close()
+
+
+@router.get("/ordenes-venta/{folio}/firma")
+def firma_de_la_orden(folio: str, usuario: str = Depends(usuario_autenticado)):
+    """Firma (PNG en base64) de la cotización de la orden, para «Ver firma». Se pide aparte porque pesa."""
+    conn = get_db_connection()
+    cursor = conn.cursor(dictionary=True)
+    try:
+        orden = db.obtener_orden(cursor, folio)
+        if orden is None:
+            raise HTTPException(status_code=404, detail="La orden de venta no existe")
+        codigo = orden.get("cotizacion_codigo")
+        return {"codigo": codigo, "firma_base64": db.firma_de_cotizacion(cursor, codigo) if codigo else None}
+    except mysql.connector.Error as err:
+        raise HTTPException(status_code=500, detail=detalle_error_db(err, "Error de base de datos al consultar la firma"))
+    finally:
+        cursor.close()
+        conn.close()
 
 
 @router.patch("/ordenes-venta/{folio}/entregada-mostrador")

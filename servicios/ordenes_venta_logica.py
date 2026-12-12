@@ -44,14 +44,42 @@ def normalizar_folio_cotizacion(texto) -> Optional[str]:
     return t or None
 
 
-def formato_folio(n: int) -> str:
-    """OV- más el número con cuatro dígitos como mínimo y sin tope (R1)."""
-    return f"OV-{int(n):04d}"
+def formato_folio(n: int, prefijo: str = "OV-") -> str:
+    """Prefijo más el número con cuatro dígitos como mínimo y sin tope (R1).
+    `OV-` es el formato histórico (backfill); `OV-M-` es el de las órdenes sin cotización."""
+    return f"{prefijo}{int(n):04d}"
+
+
+PREFIJO_SIN_COTIZACION = "OV-M-"
+
+
+def folio_desde_cotizacion(codigo) -> Optional[str]:
+    """`ZTC-422` -> `OV-422`: la orden hereda el número de su cotización, tal cual (con sus ceros:
+    `ZTC-007` -> `OV-007`). Devuelve None si el código no tiene la forma `ZTC-<dígitos>`."""
+    m = re.fullmatch(r"ZTC-(\d+)", str(codigo or "").strip().upper())
+    return f"OV-{m.group(1)}" if m else None
+
+
+def elegir_folio_heredado(base: str, ocupados: Iterable[str]) -> str:
+    """`base` si está libre; si no, `base-2`, `base-3`… (otra venta sobre la misma cotización)."""
+    usados = {str(o).strip().upper() for o in (ocupados or [])}
+    if base not in usados:
+        return base
+    n = 2
+    while f"{base}-{n}" in usados:
+        n += 1
+    return f"{base}-{n}"
 
 
 def numero_folio(folio) -> Optional[int]:
-    m = re.fullmatch(r"OV-(\d+)", str(folio or "").strip().upper())
+    m = re.fullmatch(r"OV-(?:M-)?(\d+)(?:-\d+)?", str(folio or "").strip().upper())
     return int(m.group(1)) if m else None
+
+
+def sufijo_folio(folio) -> int:
+    """Sufijo de repetición de un folio heredado: `OV-422` = 1, `OV-422-3` = 3."""
+    m = re.fullmatch(r"OV-\d+-(\d+)", str(folio or "").strip().upper())
+    return int(m.group(1)) if m else 1
 
 
 # ---------- Venta del portal (R31) ----------
@@ -198,6 +226,119 @@ def plan_marca(actual, valor: bool, usuario, ahora: datetime) -> Optional[dict]:
     return {"valor": False, "por": None, "fecha": None}
 
 
+# ---------- Relación de factura desde la orden ----------
+# La orden de venta es el único lugar donde se captura la factura. Escribe en las partidas de la venta
+# (`ventasRegistro.facturada/factura`) y, si la orden es la principal de una cotización no cancelada,
+# también en `cotizaciones.relacion_factura/metodo_pago/fecha_pago` (solo lectura en Cotizaciones).
+
+FACTURA_MAX = 100
+METODO_PAGO_MAX = 100
+
+
+def _texto_o_none(v) -> Optional[str]:
+    t = str(v).strip() if v is not None else ""
+    return t or None
+
+
+def validar_factura(factura, metodo_pago=None, fecha_pago=None) -> tuple:
+    """Devuelve (factura, método, fecha 'AAAA-MM-DD') normalizados o lanza ValueError (→ 422).
+    Sin factura (vacía o null) se quita la relación y método y fecha se descartan."""
+    f = _texto_o_none(factura)
+    if f is None:
+        return None, None, None
+    if len(f) > FACTURA_MAX:
+        raise ValueError(f"La factura admite máximo {FACTURA_MAX} caracteres")
+    m = _texto_o_none(metodo_pago)
+    if m is not None and len(m) > METODO_PAGO_MAX:
+        raise ValueError(f"El método de pago admite máximo {METODO_PAGO_MAX} caracteres")
+    d = _texto_o_none(fecha_pago)
+    if d is not None:
+        try:
+            d = date.fromisoformat(d[:10]).isoformat()
+        except ValueError:
+            raise ValueError("La fecha de pago debe tener el formato AAAA-MM-DD")
+    return f, m, d
+
+
+def plan_factura(partidas, factura, metodo, fecha, cot, es_principal, factura_enviada) -> Optional[dict]:
+    """None si no cambia nada (idempotente: partidas y, si aplica, cotización ya coinciden).
+    `cot` = fila de la cotización citada (o None); `es_principal` = esta orden es la principal de su folio."""
+    partidas = list(partidas or [])
+    homogenea = all(
+        (_texto_o_none(p.get("factura")) == factura) and (bool(p.get("facturada")) == bool(factura))
+        for p in partidas
+    )
+    toca_cot = bool(cot) and not cot.get("cancelada") and bool(es_principal)
+    cot_igual = True
+    if toca_cot:
+        cot_igual = (
+            _texto_o_none(cot.get("relacion_factura")) == factura
+            and _texto_o_none(cot.get("metodo_pago")) == metodo
+            and (_fecha_iso(cot.get("fecha_pago")) or "")[:10] == (fecha or "")
+        )
+    if homogenea and cot_igual:
+        return None
+    return {
+        "factura": factura,
+        "metodo_pago": metodo,
+        "fecha_pago": fecha,
+        "toca_cotizacion": toca_cot,
+        "bajar_enviada": bool(factura_enviada) and factura is None,
+    }
+
+
+# ---------- Seguimiento manual del envío ----------
+# Etiqueta que captura el equipo; NO altera los filtros automáticos (por despachar / en tránsito),
+# que siguen saliendo de las guías de Skydropx y de la marca de mostrador. NULL = sin captura (se muestra «Sin envío»).
+
+SEGUIMIENTOS_ENVIO = ("SIN_ENVIO", "POR_DESPACHAR", "EN_TRANSITO", "ENTREGADO", "OTROS")
+SEGUIMIENTO_OTROS_MAX = 255
+
+_TEXTO_SEGUIMIENTO = {
+    "SIN_ENVIO": "Sin envío",
+    "POR_DESPACHAR": "Por despachar",
+    "EN_TRANSITO": "En tránsito",
+    "ENTREGADO": "Entregado",
+    "OTROS": "Otros",
+}
+
+
+def validar_seguimiento_envio(valor, detalle=None):
+    """Devuelve (valor normalizado, detalle) o lanza ValueError (→ 422). El valor va en mayúsculas;
+    OTROS exige detalle (máx. 255) y con cualquier otro valor el detalle se descarta."""
+    v = str(valor).strip().upper().replace(" ", "_") if isinstance(valor, str) else ""
+    if v not in SEGUIMIENTOS_ENVIO:
+        raise ValueError("Seguimiento de envío inválido; usa " + ", ".join(SEGUIMIENTOS_ENVIO))
+    if v != "OTROS":
+        return v, None
+    d = str(detalle).strip() if detalle is not None else ""
+    if not d:
+        raise ValueError("«Otros» requiere el detalle del seguimiento")
+    if len(d) > SEGUIMIENTO_OTROS_MAX:
+        raise ValueError(f"El detalle no puede pasar de {SEGUIMIENTO_OTROS_MAX} caracteres")
+    return v, d
+
+
+def plan_seguimiento_envio(actual, actual_detalle, valor, detalle, usuario, ahora: datetime) -> Optional[dict]:
+    """None si no cambia nada (idempotente); si no, lo que se guarda (quién y cuándo)."""
+    if (actual or None) == valor and (actual_detalle or None) == detalle:
+        return None
+    return {"valor": valor, "detalle": detalle, "por": usuario, "fecha": ahora}
+
+
+def seguimiento_envio_de(o: dict) -> dict:
+    valor = o.get("seguimiento_envio") or None
+    detalle = o.get("seguimiento_envio_detalle") if valor == "OTROS" else None
+    return {
+        "valor": valor,
+        "texto": _TEXTO_SEGUIMIENTO.get(valor, "Sin envío") if valor else "Sin envío",
+        "detalle": detalle,
+        "por": o.get("seguimiento_envio_por") if valor else None,
+        "fecha": _fecha_iso(o.get("seguimiento_envio_fecha")) if valor else None,
+        "version": int(o.get("seguimiento_envio_version") or 1),
+    }
+
+
 # ---------- Armado de la orden (R17, R20) ----------
 
 def _fecha_iso(v) -> Optional[str]:
@@ -273,6 +414,7 @@ def armar_orden(o: dict, partidas, abonos, guias, cot: Optional[dict], detalle: 
             "condicion": condicion,
         },
         "envio": envio,
+        "seguimiento_envio": seguimiento_envio_de(o),
         "flete_cotizado": _num(o.get("flete_cotizado")),
     }
     if detalle:
@@ -281,6 +423,11 @@ def armar_orden(o: dict, partidas, abonos, guias, cot: Optional[dict], detalle: 
             "relacion_factura": cot.get("relacion_factura"),
             "metodo_pago": cot.get("metodo_pago"),
             "fecha_pago": _fecha_iso(cot.get("fecha_pago")),
+        }
+        # Para Firma y Complemento de pago en la orden (el complemento se mide contra el total de la cotización).
+        resultado["cotizacion_datos"] = None if not cot else {
+            "total": _num(cot.get("total")),
+            "firmada": bool(cot.get("firmada")),
         }
         resultado["partidas"] = [
             {"sku": p.get("sku"), "producto": p.get("producto"), "cantidad": p.get("cantidad"),
@@ -299,14 +446,18 @@ def armar_orden(o: dict, partidas, abonos, guias, cot: Optional[dict], detalle: 
 # ---------- Orden principal ----------
 
 def orden_principal(ordenes: Iterable[dict]) -> Optional[dict]:
-    """La activa de mayor folio; si no hay activas, la de mayor folio."""
+    """La activa más reciente; si no hay activas, la más reciente. «Más reciente» = mayor `id` si las
+    filas lo traen (los folios heredados de la cotización ya no crecen con el tiempo) y, si no,
+    mayor número de folio y luego mayor sufijo (`OV-422-2` > `OV-422`)."""
     ordenes = list(ordenes or [])
     if not ordenes:
         return None
 
     def clave(o):
         n = numero_folio(o.get("folio"))
-        return n if n is not None else -1
+        ident = o.get("id")
+        return (ident if isinstance(ident, int) else -1,
+                n if n is not None else -1, sufijo_folio(o.get("folio")))
 
     activas = [o for o in ordenes if o.get("estado") == "activa"]
     return max(activas or ordenes, key=clave)

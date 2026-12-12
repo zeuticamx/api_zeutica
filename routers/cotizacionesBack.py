@@ -61,15 +61,6 @@ class CotizacionSchema(BaseModel):
     cliente_id: Optional[StrictInt] = Field(default=None, ge=1)
     items: List[ItemCotizacion]
 
-# Creamos el "molde" para los datos que enviará el frontend
-class VinculoFactura(BaseModel):
-    id: int
-    codigo_cotizacion: str  
-    relacion_factura: Optional[str] = None
-    metodo_pago: Optional[str] = None
-    fecha_pago: Optional[str] = None
-    usuario: str
-
 @router.get("/cotizaciones/nuevo-codigo")
 async def obtener_nuevo_codigo():
     """
@@ -297,92 +288,12 @@ async def consulta_cotizacion():
         connection.close()
 
 @router.post("/relacionFactura")
-async def vincular_factura(vinculos: List[VinculoFactura]):
-    """
-    Registra la relacion de cotizacion a factura realizada para vincular pago.
-    """
-    connection = get_db_connection()
-    ventas_marcadas = {}  # codigo_cotizacion -> filas de ventasRegistro actualizadas
-    try:
-        with connection.cursor() as cursor:
-            # Recorremos cada cotización modificada que llegó desde frontend
-            for v in vinculos:
-                cursor.execute("SELECT relacion_factura, COALESCE(cancelada, 0) FROM cotizaciones WHERE codigo_cotizacion = %s FOR UPDATE",
-                               (v.codigo_cotizacion,))
-                previa = cursor.fetchall()
-                # Una cotización cancelada no se factura ni se le quita la factura: 409 y no se
-                # guarda nada del lote (el rollback deshace los vínculos anteriores).
-                if previa and previa[0][1]:
-                    raise HTTPException(status_code=409, detail=cancelacion.mensaje_cancelada(v.codigo_cotizacion))
-                factura_previa = str((previa[0][0] if previa else None) or "").strip() or None
-
-                # Actualizamos el registro.
-                sql = "UPDATE cotizaciones SET relacion_factura = %s, metodo_pago = %s, fecha_pago = %s WHERE codigo_cotizacion = %s"
-                cursor.execute(sql, (v.relacion_factura, v.metodo_pago, v.fecha_pago, v.codigo_cotizacion))
-
-                # Las ventas que salieron de esta cotización (ventasRegistro.cotizacion, sin FK)
-                # quedan facturadas. Si se le quita la factura, regresan a pendientes solo las
-                # que tenían esa misma factura (no se pisa una marcada a mano desde Reportes).
-                # Cambiar solo forma/fecha de pago sin factura no toca las ventas.
-                factura = str(v.relacion_factura or "").strip() or None
-                if factura:
-                    cursor.execute(
-                        "UPDATE ventasRegistro SET facturada = 1, factura = %s WHERE cotizacion = %s",
-                        (factura, v.codigo_cotizacion))
-                    ventas_marcadas[v.codigo_cotizacion] = cursor.rowcount
-                elif factura_previa:
-                    cursor.execute(
-                        "UPDATE ventasRegistro SET facturada = 0, factura = NULL WHERE cotizacion = %s AND factura = %s",
-                        (v.codigo_cotizacion, factura_previa))
-
-            # Guardamos los cambios
-            connection.commit()
-
-            # Bitácora: un movimiento por cada vínculo (después del commit, como antes).
-            for v in vinculos:
-                mov_reg.registrar_movimiento(v.usuario, f"Vinculó factura {v.relacion_factura} a cotización {v.codigo_cotizacion}", "Cotizaciones")
-
-            # Aviso por vínculo (antes solo vivía en el workflow n8n, que nadie llama).
-            for v in vinculos:
-                if not v.relacion_factura:
-                    continue
-                codigo_safe = html.escape(str(v.codigo_cotizacion))
-                factura_safe = html.escape(str(v.relacion_factura))
-                message = (
-                    f"🧾 <b>Factura vinculada a cotización</b>\n\n"
-                    f"• <b>Cotización:</b> <code>{codigo_safe}</code>\n"
-                    f"• <b>Factura:</b> {factura_safe}\n"
-                    f"• <b>Método de pago:</b> {html.escape(str(v.metodo_pago or '—'))}\n"
-                    f"• <b>Fecha de pago:</b> {html.escape(str(v.fecha_pago or '—'))}\n"
-                    f"• <b>Usuario:</b> {html.escape(str(v.usuario))}"
-                )
-                if ventas_marcadas.get(v.codigo_cotizacion):
-                    message += f"\n• <b>Partidas de venta marcadas facturadas:</b> {ventas_marcadas[v.codigo_cotizacion]}"
-                asyncio.create_task(send_telegram_alert(message))
-            try:
-                from servicios import notificaciones_service
-                for v in vinculos:
-                    if not v.relacion_factura:
-                        continue
-                    await notificaciones_service.crear_y_notificar_todos(
-                        f"Factura {v.relacion_factura} vinculada",
-                        f"Cotización {v.codigo_cotizacion} vinculada a factura {v.relacion_factura} "
-                        f"({v.metodo_pago or 's/método'}, {v.fecha_pago or 's/fecha'}) por {v.usuario}.",
-                        "info")
-            except Exception as err:
-                print(f"Vinculó factura, pero falló persistir notificaciones: {err}")
-            
-        return {"status": "success", "mensaje": "Facturas vinculadas"}
-
-    except HTTPException:
-        connection.rollback()
-        raise
-    except Exception as e:
-        connection.rollback()
-        print(f"Error al vincular factura: {e}")
-        raise HTTPException(status_code=500, detail=detalle_error_db(e, "Error interno del servidor"))
-    finally:
-        connection.close()
+async def vincular_factura():
+    """RETIRADO: la factura se relaciona desde Órdenes de venta (`PATCH /ordenes-venta/{folio}/factura`).
+    La cotización conserva `relacion_factura`, `metodo_pago` y `fecha_pago` solo de lectura."""
+    raise HTTPException(
+        status_code=410,
+        detail="La relación de factura se hace desde Órdenes de venta (PATCH /ordenes-venta/{folio}/factura)")
 
 class vinculoPago(BaseModel):
     codigo_cotizacion: str
@@ -512,34 +423,14 @@ class SeguimientoUpdate(BaseModel):
 @router.post("/cotizaciones/seguimiento")
 async def actualizar_seguimiento(datos: SeguimientoUpdate):
     """
-    Actualiza el seguimiento de una cotización: catálogo cerrado (ESPERANDO, PAGADO,
-    ENVIADO, ENTREGADO, OTROS) y, con OTROS, un detalle de texto libre. Valor fuera del
-    catálogo -> 422; vacío = sin seguimiento.
+    RETIRADA: el seguimiento del envío ahora se captura a mano en Órdenes de venta
+    (PATCH /ordenes-venta/{folio}/seguimiento). Las columnas `seguimiento` y `seguimiento_otros`
+    se conservan solo para el volcado al CRM; ya no se escriben desde aquí.
     """
-    valor, detalle = seguimiento_cat.normalizar_seguimiento(datos.seguimiento, datos.seguimiento_otros)
-    connection = get_db_connection()
-    try:
-        with connection.cursor() as cursor:
-            sql = "UPDATE cotizaciones SET seguimiento = %s, seguimiento_otros = %s WHERE codigo_cotizacion = %s"
-            cursor.execute(sql, (valor, detalle, datos.codigo_cotizacion))
-
-            if cursor.rowcount == 0:
-                raise HTTPException(status_code=404, detail=f"Cotización {datos.codigo_cotizacion} no encontrada")
-
-            connection.commit()
-
-            mov_reg.registrar_movimiento(datos.usuario or "", f"Actualizó seguimiento de cotización {datos.codigo_cotizacion}", "Cotizaciones")
-
-            return {"status": "success", "mensaje": f"Seguimiento actualizado en {datos.codigo_cotizacion}"}
-
-    except HTTPException:
-        raise
-    except mysql.connector.Error as err:
-        connection.rollback()
-        print(f"Error BD al actualizar seguimiento: {err}")
-        raise HTTPException(status_code=500, detail=detalle_error_db(err, "Error BD"))
-    finally:
-        connection.close()
+    raise HTTPException(
+        status_code=410,
+        detail="El seguimiento de cotizaciones se retiró; el seguimiento del envío se edita en Órdenes de venta",
+    )
 
 class vendido(BaseModel):
     vendido: int

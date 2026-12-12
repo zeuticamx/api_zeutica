@@ -48,22 +48,10 @@ def api(monkeypatch):
     return TestClient(app), db
 
 
-def test_guarda_valor_y_detalle(api):
+def test_edicion_retirada_da_410_y_no_toca_bd(api):
+    # El seguimiento del envío se edita en Órdenes de venta; esta ruta ya no escribe.
     client, db = api
-    r = client.post("/cotizaciones/seguimiento", json={"codigo_cotizacion": "ZTC-1", "seguimiento": "otros", "seguimiento_otros": "Espera anticipo"})
-    assert r.status_code == 200
-    assert db.ejecutados[0][1] == ("OTROS", "Espera anticipo", "ZTC-1")
-
-
-def test_texto_libre_viejo_da_422_y_no_toca_bd(api):
-    client, db = api
-    r = client.post("/cotizaciones/seguimiento", json={"codigo_cotizacion": "ZTC-1", "seguimiento": "le llamé"})
-    assert r.status_code == 422 and db.ejecutados == []
-
-
-def test_null_limpia_y_404_si_no_existe(api):
-    client, db = api
-    assert client.post("/cotizaciones/seguimiento", json={"codigo_cotizacion": "ZTC-1", "seguimiento": None}).status_code == 200
-    assert db.ejecutados[0][1] == (None, None, "ZTC-1")
-    db.filas = 0
-    assert client.post("/cotizaciones/seguimiento", json={"codigo_cotizacion": "X", "seguimiento": "PAGADO"}).status_code == 404
+    for cuerpo in ({"codigo_cotizacion": "ZTC-1", "seguimiento": "otros", "seguimiento_otros": "x"},
+                   {"codigo_cotizacion": "ZTC-1", "seguimiento": None}):
+        assert client.post("/cotizaciones/seguimiento", json=cuerpo).status_code == 410
+    assert db.ejecutados == []

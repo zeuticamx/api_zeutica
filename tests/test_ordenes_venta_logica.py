@@ -277,6 +277,34 @@ def test_orden_principal_compara_numero_no_texto():
     assert L.orden_principal(ords)["folio"] == "OV-10000"
 
 
+def test_folio_desde_cotizacion():
+    assert L.folio_desde_cotizacion("ZTC-422") == "OV-422"
+    assert L.folio_desde_cotizacion(" ztc-007 ") == "OV-007"
+    for raro in (None, "", "ABC-1", "ZTC-", "ZTC-12A", "NO-EXISTE"):
+        assert L.folio_desde_cotizacion(raro) is None
+
+
+def test_elegir_folio_heredado_agrega_sufijo_si_esta_ocupado():
+    assert L.elegir_folio_heredado("OV-9", []) == "OV-9"
+    assert L.elegir_folio_heredado("OV-9", ["OV-9"]) == "OV-9-2"
+    assert L.elegir_folio_heredado("OV-9", ["OV-9", "OV-9-2"]) == "OV-9-3"
+    assert L.elegir_folio_heredado("OV-9", ["OV-90"]) == "OV-9"
+
+
+def test_formato_sin_cotizacion_y_numero_de_los_formatos_nuevos():
+    assert L.formato_folio(7, L.PREFIJO_SIN_COTIZACION) == "OV-M-0007"
+    assert L.numero_folio("OV-M-0007") == 7 and L.numero_folio("OV-422-3") == 422
+    assert L.sufijo_folio("OV-422") == 1 and L.sufijo_folio("OV-422-3") == 3
+
+
+def test_orden_principal_con_sufijo_y_con_id():
+    assert L.orden_principal([{"folio": "OV-9", "estado": "activa"},
+                              {"folio": "OV-9-2", "estado": "activa"}])["folio"] == "OV-9-2"
+    # con id gana la más reciente aunque su número de folio sea menor
+    ords = [{"id": 1, "folio": "OV-0300", "estado": "activa"}, {"id": 2, "folio": "OV-12", "estado": "activa"}]
+    assert L.orden_principal(ords)["folio"] == "OV-12"
+
+
 def test_orden_principal_vacio():
     assert L.orden_principal([]) is None
 
@@ -368,3 +396,59 @@ def test_validar_filtro_y_escapar_like():
     with pytest.raises(ValueError):
         L.validar_filtro("otro")
     assert L.escapar_like("50%_a\\b") == "50\\%\\_a\\\\b"
+
+
+# ---------- Seguimiento manual del envío ----------
+
+def test_validar_seguimiento_envio():
+    assert L.validar_seguimiento_envio(" en tránsito ".replace("á", "a"), "x") == ("EN_TRANSITO", None)
+    assert L.validar_seguimiento_envio("sin envio", None) == ("SIN_ENVIO", None)
+    assert L.validar_seguimiento_envio("otros", " a ") == ("OTROS", "a")
+    for malo in (None, "", "LLAMAR", 3):
+        with pytest.raises(ValueError):
+            L.validar_seguimiento_envio(malo)
+    with pytest.raises(ValueError):
+        L.validar_seguimiento_envio("OTROS", "")
+    with pytest.raises(ValueError):
+        L.validar_seguimiento_envio("OTROS", "x" * 256)
+
+
+def test_plan_seguimiento_envio_idempotente():
+    ahora = datetime(2026, 1, 1)
+    assert L.plan_seguimiento_envio("ENTREGADO", None, "ENTREGADO", None, "ana", ahora) is None
+    assert L.plan_seguimiento_envio(None, None, "ENTREGADO", None, "ana", ahora)["por"] == "ana"
+    assert L.plan_seguimiento_envio("OTROS", "a", "OTROS", "b", "ana", ahora) is not None
+
+
+# ---------- Relación de factura desde la orden ----------
+
+def test_validar_factura_normaliza_y_descarta_sin_factura():
+    assert L.validar_factura(" F-1 ", " PUE ", "2026-05-04T10:00:00") == ("F-1", "PUE", "2026-05-04")
+    assert L.validar_factura("  ", "PUE", "2026-05-04") == (None, None, None)
+    assert L.validar_factura(None) == (None, None, None)
+    assert L.validar_factura("F-1") == ("F-1", None, None)
+
+
+@pytest.mark.parametrize("args", [("x" * 101,), ("F-1", "m" * 101), ("F-1", None, "04/05/2026"), ("F-1", None, "nada")])
+def test_validar_factura_rechaza(args):
+    with pytest.raises(ValueError):
+        L.validar_factura(*args)
+
+
+def test_plan_factura_idempotente_y_cambios():
+    ps = [{"factura": "F-1", "facturada": 1}, {"factura": "F-1", "facturada": 1}]
+    assert L.plan_factura(ps, "F-1", None, None, None, False, 0) is None
+    assert L.plan_factura(ps, "F-2", None, None, None, False, 0)["factura"] == "F-2"
+    # una partida sin marcar rompe la homogeneidad
+    assert L.plan_factura(ps + [{"factura": None, "facturada": 0}], "F-1", None, None, None, False, 0) is not None
+    assert L.plan_factura([{"factura": None, "facturada": 0}], None, None, None, None, False, 1) is None
+    quitar = L.plan_factura(ps, None, None, None, None, False, 1)
+    assert quitar["bajar_enviada"] is True and quitar["toca_cotizacion"] is False
+
+
+def test_plan_factura_toca_cotizacion_solo_si_principal_y_no_cancelada():
+    ps = [{"factura": "F-1", "facturada": 1}]
+    cot = {"cancelada": 0, "relacion_factura": "F-1", "metodo_pago": None, "fecha_pago": None}
+    assert L.plan_factura(ps, "F-1", "PUE", None, cot, True, 0)["toca_cotizacion"] is True
+    assert L.plan_factura(ps, "F-1", "PUE", None, cot, False, 0) is None
+    assert L.plan_factura(ps, "F-1", "PUE", None, dict(cot, cancelada=1), True, 0) is None

@@ -67,6 +67,10 @@ class FakeCursor:
                                     "cotizacion_viva": viva, "flete_cotizado": flete,
                                     "creada_por": usuario, "fecha_creada": ahora})
             self.rowcount = 1
+        elif q.startswith("SELECT folio FROM ordenes_venta WHERE folio = "):
+            base = params[0]
+            self._resultado = [{"folio": o["folio"]} for o in self.db.ordenes
+                               if o["folio"] == base or o["folio"].startswith(base + "-")]
         elif q.startswith("SELECT folio FROM ordenes_venta WHERE id_ventas"):
             self._resultado = [{"folio": o["folio"]} for o in self.db.ordenes if o["id_ventas"] == params[0]][:1]
         elif q.startswith("INSERT INTO ventasRegistro"):

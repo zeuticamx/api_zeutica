@@ -303,6 +303,57 @@ async def _get(client: httpx.AsyncClient, url: str, token: str, params: dict | N
         raise MeliError(f"GET {url}: {err}")
 
 
+# Lectura de publicaciones una por una. MeLi está retirando el multiget
+# `GET /items?ids=…` para esta app: responde 403 «ResourceDeprecated» de forma
+# intermitente (comprobado el 2026-12-11), mientras `GET /items/{id}` sigue
+# funcionando. Equivalencias con el multiget: una publicación con 403/404 se
+# omite (como un `code` distinto de 200 dentro del lote); cualquier otro error
+# (401, 429, 5xx, red) se propaga para que el job reintente. Si ninguna
+# publicación responde se propaga también: no se trata como «sin datos».
+MELI_ITEMS_CONCURRENCIA = 5
+_OMITIBLES = (403, 404)
+
+
+async def detalles_items(client: httpx.AsyncClient, token: str, ids: list,
+                         attributes: str,
+                         concurrencia: int = MELI_ITEMS_CONCURRENCIA) -> list:
+    ids = [str(i) for i in ids if i]
+    if not ids:
+        return []
+    sem = asyncio.Semaphore(max(1, concurrencia))
+    omitidos: list = []
+
+    async def _uno(item_id: str):
+        async with sem:
+            try:
+                r = await client.get(f"{MELI_API}/items/{item_id}",
+                                     headers={"Authorization": f"Bearer {token}"},
+                                     params={"attributes": attributes}, timeout=30.0)
+            except httpx.HTTPError as err:
+                raise MeliError(f"GET {MELI_API}/items/{item_id}: {err}")
+            if r.status_code in _OMITIBLES:
+                omitidos.append((item_id, r.status_code, r.text[:200]))
+                return None
+            if r.status_code >= 400:
+                raise MeliError(f"GET {MELI_API}/items/{item_id}: HTTP {r.status_code} {r.text[:300]}")
+            try:
+                body = r.json()
+            except ValueError:
+                raise MeliError(f"GET {MELI_API}/items/{item_id}: respuesta no es JSON")
+            return body if isinstance(body, dict) else None
+
+    resultados = await asyncio.gather(*(_uno(i) for i in ids))
+    out = [b for b in resultados if b is not None]
+    if omitidos:
+        print(f"MeLi items: {len(omitidos)} de {len(ids)} publicaciones omitidas; "
+              f"primera: {omitidos[0][0]} HTTP {omitidos[0][1]} {omitidos[0][2]}")
+    if not out:
+        ej = (f" (ej. {omitidos[0][0]} HTTP {omitidos[0][1]} {omitidos[0][2]})"
+              if omitidos else "")
+        raise MeliError(f"Ninguna de {len(ids)} publicaciones respondió{ej}")
+    return out
+
+
 async def buscar_ventas_72h(client: httpx.AsyncClient, token: str) -> list:
     me = await _get(client, f"{MELI_API}/users/me", token)
     seller = me.get("id")

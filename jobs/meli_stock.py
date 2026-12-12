@@ -479,17 +479,11 @@ async def _ids_activos(client: httpx.AsyncClient, token: str) -> list:
 
 
 async def _detalles(client: httpx.AsyncClient, token: str, ids: list) -> list:
-    from jobs.meli_ventas import _get, MELI_API
-    out = []
-    for i in range(0, len(ids), 20):
-        lote = ids[i:i + 20]
-        data = await _get(client, f"{MELI_API}/items", token,
-                          {"ids": ",".join(lote),
-                           "attributes": "id,title,available_quantity,seller_custom_field,shipping,variations,buying_mode"})
-        for r in (data if isinstance(data, list) else []):
-            if r.get("code") == 200 and isinstance(r.get("body"), dict):
-                out.append(r["body"])
-    return out
+    # Una por una: el multiget /items?ids= da 403 ResourceDeprecated (ver detalles_items).
+    from jobs.meli_ventas import detalles_items
+    return await detalles_items(
+        client, token, ids,
+        "id,title,available_quantity,seller_custom_field,shipping,variations,buying_mode")
 
 
 def mapa_db(ids: list) -> dict:

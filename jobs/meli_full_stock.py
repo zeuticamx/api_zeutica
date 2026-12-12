@@ -143,17 +143,11 @@ def guardar_estado(alertas: list, hoy: date):
 
 
 async def _detalles(client: httpx.AsyncClient, token: str, ids: list) -> list:
-    from jobs.meli_ventas import _get, MELI_API
-    if not ids:
-        return []
-    data = await _get(client, f"{MELI_API}/items", token,
-                      {"ids": ",".join(ids),
-                       "attributes": "id,title,available_quantity,price,status,permalink,shipping,seller_sku"})
-    out = []
-    for r in (data if isinstance(data, list) else [data]):
-        if isinstance(r, dict) and r.get("code") == 200 and isinstance(r.get("body"), dict):
-            out.append(r["body"])
-    return out
+    # Una por una: el multiget /items?ids= da 403 ResourceDeprecated (ver detalles_items).
+    from jobs.meli_ventas import detalles_items
+    return await detalles_items(
+        client, token, ids,
+        "id,title,available_quantity,price,status,permalink,shipping,seller_sku")
 
 
 # ---------- Orquestador ----------
