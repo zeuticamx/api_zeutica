@@ -70,10 +70,11 @@ class FakeCursor:
             if c and c["cliente_id"] is None and not db.ligado_por_otro:
                 c["cliente_id"] = params[0]
                 self.rowcount = 1
-        elif q.startswith("UPDATE crm_interacciones SET seguimiento_cerrado = 1, version = version + 1 WHERE cliente_id = %s AND cotizacion_codigo"):
-            self.rowcount = db.abiertos_folio.get(params[1], 0)
         elif q.startswith("UPDATE crm_interacciones SET seguimiento_cerrado = 1, version = version + 1 WHERE cliente_id"):
-            self.rowcount = db.abiertos.get(params[0], 0)
+            if "cotizacion_codigo = %s" in q:
+                self.rowcount = db.abiertos_folio.get(params[1], 0)
+            else:  # interacción general: solo los seguimientos sin folio
+                self.rowcount = db.abiertos.get(params[0], 0)
         elif q.startswith("INSERT INTO crm_interacciones"):
             self.lastrowid = 501
             self.rowcount = 1
@@ -433,6 +434,30 @@ def test_seguimientos_devuelve_version_y_quien_edito(client, db):
     assert "i.version" in q and "i.editado_por" in q and "i.fecha_editado" in q
 
 
+def test_folio_de_cotizacion_se_expone_en_seguimientos_bitacora_ficha_y_agenda(client, db):
+    client.get("/crm/seguimientos", headers=ANA)
+    q, _ = db.consultas("SELECT i.id, i.cliente_id")[-1]
+    assert "i.cotizacion_codigo" in q
+    client.get("/crm/interacciones", headers=ANA)
+    q, _ = db.consultas("SELECT i.id, i.cliente_id")[-1]
+    assert "i.cotizacion_codigo" in q
+    client.get("/crm/clientes/3", headers=ANA)
+    q, _ = db.consultas("SELECT id, vendedor, tipo")[-1]
+    assert "cotizacion_codigo" in q
+    client.get("/crm/agenda", params={"desde": "2026-10-01", "hasta": "2026-10-07"}, headers=ANA)
+    qs = [q for q, _ in db.ejecutados if "AS seguimiento_id" in q]
+    assert qs and "i.cotizacion_codigo" in qs[-1]
+
+
+def test_busqueda_q_incluye_el_folio_de_cotizacion(client, db):
+    client.get("/crm/seguimientos", params={"q": "ZTC-9"}, headers=ANA)
+    q, p = db.ejecutados[-1]
+    assert "i.cotizacion_codigo LIKE" in q and "%ZTC-9%" in p
+    client.get("/crm/interacciones", params={"q": "ZTC-9"}, headers=ANA)
+    q, p = db.ejecutados[-1]
+    assert "i.cotizacion_codigo LIKE" in q and "%ZTC-9%" in p
+
+
 @pytest.mark.parametrize("ruta", ["/crm/metricas/resumen", "/crm/metricas/embudo", "/crm/vendedores"])
 def test_metricas_y_vendedores_son_de_lectura_abierta(client, db, ruta):
     assert client.get(ruta, headers=ANA).status_code == 200
@@ -610,11 +635,13 @@ def _con_folio(folio="ZTC-1", cliente=3, **extra):
     return {"cliente_id": cliente, "tipo": "llamada", "cotizacion_codigo": folio, **extra}
 
 
-def test_sin_folio_sigue_cerrando_todos_los_seguimientos_del_cliente(client, db):
+def test_sin_folio_cierra_solo_los_seguimientos_generales_del_cliente(client, db):
     r = client.post("/crm/interacciones", json={"cliente_id": 3, "tipo": "llamada"}, headers=ANA)
     assert r.json()["seguimientos_cerrados"] == 2
     assert "cotizacion_codigo" not in r.json()
     assert db.consultas("SELECT id, cliente_id, COALESCE(vendido") == []
+    (qc, pc), = db.consultas("UPDATE crm_interacciones SET seguimiento_cerrado")
+    assert "cotizacion_codigo IS NULL" in qc and pc == (3,)
     (q, _), = db.consultas("INSERT INTO crm_interacciones")
     assert "cotizacion_codigo" not in q
 

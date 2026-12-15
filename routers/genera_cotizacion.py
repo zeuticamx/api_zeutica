@@ -33,6 +33,9 @@ class ItemCotizacion(BaseModel):
     cantidad: int
     precio_unitario: float
     total_linea: float
+    # Lista de precios usada al cotizar (precio | precio_2 | precio_3). Opcional: las
+    # cotizaciones viejas no la tienen y el duplicado cae a Precio A.
+    lista_precio: Optional[str] = None
 
 class CotizacionSchema(BaseModel):   
     codigo_cotizacion: Optional[str] = None  # Se asignará automáticamente 

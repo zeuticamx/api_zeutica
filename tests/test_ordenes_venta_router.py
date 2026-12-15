@@ -79,12 +79,40 @@ class FakeCursor:
             self._filas = sorted([o for o in self.db.ordenes if o.get("cotizacion_codigo") == params[0]], key=lambda x: -x["id"])
         elif q.startswith("SELECT v.id, TRIM(CAST(v.id_ventas"):
             self._filas = [p for p in self.db.partidas if str(p["id_ventas"]).strip() in params]
+        elif q.startswith("SELECT v.id, v.sku, v.producto"):
+            self._filas = sorted(
+                [p for p in self.db.partidas if str(p["id_ventas"]).strip() == str(params[0]).strip()],
+                key=lambda p: (p["sku"], p["id"]))
+        elif q.startswith("SELECT 1 FROM abonos a WHERE"):
+            hay = any(str(a["id_ventas"]).strip() == str(params[0]).strip() and a["saldo_abonado"] > 0
+                      for a in self.db.abonos)
+            self._filas = [{"1": 1}] if hay else []
         elif q.startswith("SELECT TRIM(a.id_ventas)"):
             self._filas = [a for a in self.db.abonos if str(a["id_ventas"]).strip() in params and a["saldo_abonado"] > 0]
+        elif q.startswith("SELECT TRIM(c.id_ventas) AS id_ventas"):
+            self._filas = [c for c in self.db.cancelaciones if str(c["id_ventas"]).strip() in params]
         elif q.startswith("SELECT g.id, g.codigo_cotizacion"):
             self._filas = [g for g in self.db.guias if _norm(g["codigo_cotizacion"]) in params]
         elif q.startswith("SELECT c.codigo_cotizacion"):
             self._filas = [c for c in self.db.cotizaciones if _norm(c["codigo_cotizacion"]) in params]
+        elif q.startswith("UPDATE ventasRegistro SET estatus = 'cancelada'"):
+            llave = str(params[0]).strip()
+            for p in self.db.partidas:
+                if str(p["id_ventas"]).strip() == llave and p["estatus"] == "activa":
+                    p["estatus"] = "cancelada"
+                    self.rowcount += 1
+        elif q.startswith("INSERT INTO ventas_cancelaciones"):
+            id_ventas, usuario, motivo, fecha = params
+            self.db.cancelaciones.append({"id_ventas": id_ventas, "usuario": usuario, "motivo": motivo, "fecha": fecha})
+            self.rowcount = 1
+        elif q.startswith("UPDATE productos SET stock_bodega"):
+            cantidad, sku = params
+            if sku in self.db.productos:
+                self.db.productos[sku] += cantidad
+                self.rowcount = 1
+        elif q.startswith("DELETE FROM comisiones_ventas"):
+            self.db.comisiones = [c for c in self.db.comisiones if str(c).strip() != str(params[0]).strip()]
+            self.rowcount = 1
         elif q.startswith("UPDATE ventasRegistro SET facturada"):
             marcar = q.startswith("UPDATE ventasRegistro SET facturada = 1")
             llave = params[-1]
@@ -129,6 +157,9 @@ class FakeCursor:
 class FakeDB:
     def __init__(self):
         self.ordenes, self.partidas, self.abonos, self.guias, self.cotizaciones = [], [], [], [], []
+        self.cancelaciones = []
+        self.productos = {}
+        self.comisiones = []
         self.ejecutados = []
         self.commits = self.rollbacks = 0
 
@@ -687,3 +718,105 @@ def test_firma_de_la_orden(db):
     db.orden(2); db.partida("1002")
     assert cliente().get("/ordenes-venta/OV-0002/firma").json() == {"codigo": None, "firma_base64": None}
     assert cliente().get("/ordenes-venta/OV-9999/firma").status_code == 404
+
+
+# ---------- Cancelar la venta (solo gerencia) ----------
+
+@pytest.fixture
+def cancelacion(db, monkeypatch):
+    """Gerencia = usuario «gerencia»; Oficina se sustituye (su SQL tiene sus propias pruebas)."""
+    from servicios import permisos
+    monkeypatch.setattr(permisos, "es_gerencia", lambda u: u == "gerencia")
+    monkeypatch.setattr(permisos, "nivel_usuario", lambda u: "developer" if u == "dev" else "ventas")
+    oficina = []
+    monkeypatch.setattr(ordenes_venta.ubicacion_oficina, "reponer_oficina",
+                        lambda cur, sku, piezas: oficina.append((sku, piezas)) or {"sku": sku})
+
+    async def _proc(cambios, usuario, motivo="venta"):
+        oficina.append(("procesado", len(cambios)))
+
+    monkeypatch.setattr(ordenes_venta.ubicacion_oficina, "procesar_cambios", _proc)
+    db.oficina = oficina
+    return db
+
+
+def test_cancelar_repone_stock_y_oficina_borra_comision_y_deja_rastro(cancelacion):
+    db = cancelacion
+    db.orden(1, cot="ZTC-1"); db.partida("1001"); db.partida("1001", sku="SKU2", cantidad=3)
+    db.productos.update({"SKU1": 10, "SKU2": 0})
+    db.comisiones.append("1001"); db.comisiones.append("9999")
+    r = cliente("gerencia").post("/ordenes-venta/OV-0001/cancelar", json={"motivo": "  error de captura "})
+    assert r.status_code == 200, r.text
+    d = r.json()
+    assert d["estado"] == "cancelada"
+    assert d["cancelacion"]["por"] == "gerencia" and d["cancelacion"]["motivo"] == "error de captura"
+    assert db.productos == {"SKU1": 12, "SKU2": 3}
+    assert ("SKU1", 2) in db.oficina and ("SKU2", 3) in db.oficina
+    assert db.comisiones == ["9999"]
+    assert all(p["estatus"] == "cancelada" for p in db.partidas)
+    assert db.commits == 1 and db.rollbacks == 0
+    assert bitacora and "Canceló la venta" in bitacora[0][1]
+    assert any(a[0] == "telegram" for a in avisos)
+
+
+def test_cancelar_motivo_opcional(cancelacion):
+    db = cancelacion
+    db.orden(1); db.partida("1001"); db.productos["SKU1"] = 0
+    r = cliente("gerencia").post("/ordenes-venta/OV-0001/cancelar", json={})
+    assert r.status_code == 200 and r.json()["cancelacion"]["motivo"] is None
+
+
+@pytest.mark.parametrize("usuario", ["ana", "dev"])
+def test_cancelar_solo_gerencia_403_sin_tocar_nada(cancelacion, usuario):
+    db = cancelacion
+    db.orden(1); db.partida("1001"); db.productos["SKU1"] = 5
+    r = cliente(usuario).post("/ordenes-venta/OV-0001/cancelar", json={})
+    assert r.status_code == 403
+    assert db.partidas[0]["estatus"] == "activa" and db.productos["SKU1"] == 5 and db.commits == 0
+
+
+def test_cancelar_404_y_ya_cancelada_409(cancelacion):
+    db = cancelacion
+    assert cliente("gerencia").post("/ordenes-venta/OV-0009/cancelar", json={}).status_code == 404
+    db.orden(1); db.partida("1001", estatus="cancelada")
+    r = cliente("gerencia").post("/ordenes-venta/OV-0001/cancelar", json={})
+    assert r.status_code == 409 and "cancelada" in r.json()["detail"]
+    assert db.rollbacks >= 1
+
+
+def test_cancelar_con_factura_409(cancelacion):
+    db = cancelacion
+    db.orden(1); db.partida("1001", facturada=1, factura="F-1"); db.productos["SKU1"] = 1
+    r = cliente("gerencia").post("/ordenes-venta/OV-0001/cancelar", json={})
+    assert r.status_code == 409 and "factura" in r.json()["detail"]
+    assert db.productos["SKU1"] == 1 and db.partidas[0]["estatus"] == "activa"
+
+
+def test_cancelar_con_abonos_409(cancelacion):
+    db = cancelacion
+    db.orden(1); db.partida("1001"); db.abonos.append({"id_ventas": "1001", "saldo_abonado": 50})
+    r = cliente("gerencia").post("/ordenes-venta/OV-0001/cancelar", json={})
+    assert r.status_code == 409 and "abonos" in r.json()["detail"]
+
+
+def test_cancelar_motivo_largo_422(cancelacion):
+    db = cancelacion
+    db.orden(1); db.partida("1001")
+    assert cliente("gerencia").post("/ordenes-venta/OV-0001/cancelar", json={"motivo": "x" * 501}).status_code == 422
+
+
+def test_cancelar_sku_sin_producto_avisa_y_no_repone_oficina(cancelacion):
+    db = cancelacion
+    db.orden(1); db.partida("1001")      # SKU1 no está en db.productos
+    r = cliente("gerencia").post("/ordenes-venta/OV-0001/cancelar", json={})
+    assert r.status_code == 200
+    assert any("SKU1" in a for a in r.json()["avisos"])
+    assert ("SKU1", 2) not in db.oficina
+
+
+def test_cancelar_con_guias_activas_avisa_sin_cancelarlas(cancelacion):
+    db = cancelacion
+    db.orden(1, cot="ZTC-1"); db.partida("1001"); db.productos["SKU1"] = 0; db.guia("ZTC-1", "in_transit")
+    r = cliente("gerencia").post("/ordenes-venta/OV-0001/cancelar", json={})
+    assert r.status_code == 200 and any("guía" in a for a in r.json()["avisos"])
+    assert db.guias[0]["estatus"] == "in_transit"

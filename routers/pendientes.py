@@ -307,7 +307,8 @@ async def terminar_pendiente(act: pendientes):
 # memoria: todo sale de MySQL, así que ya no existe «recargar». El usuario sale del token:
 # cada quien ve y opera sus tareas; gerencia puede ver y crear las de cualquiera.
 #   cola    = estado 'pendiente' y visible (fecha_visible NULL o ya llegada)
-#   orden   = prioridad (alta, media, baja) -> fecha_promesa más cercana -> fecha más antigua
+#   orden   = prioridad (alta, media, baja) -> la que llegó primero (fecha de registro; el id
+#             desempata el mismo día). La fecha_promesa se muestra pero YA NO ordena.
 #   atender = 'pendiente' -> 'en proceso'; un usuario puede tener varias abiertas a la vez
 #   terminar= -> 'terminado'; si tiene recurrencia, clona la siguiente instancia (oculta hasta su fecha)
 PRIORIDADES = ("alta", "media", "baja")
@@ -362,10 +363,10 @@ def pendiente_json(fila: dict) -> dict:
 
 
 def clave_orden(p: dict):
-    """Orden de atención sobre pendiente_json(): prioridad, promesa más cercana, fecha más antigua
-    (sin fecha al final); el id desempata para que el orden sea estable."""
-    return (p["prioridadNumerica"], p["fechaPromesa"] is None, p["fechaPromesa"] or "",
-            p["fecha"] is None, p["fecha"] or "", p["id"])
+    """Orden de atención sobre pendiente_json(): prioridad (alta, media, baja) y, dentro de cada una,
+    la que LLEGÓ PRIMERO (`fecha` de registro; el `id` desempata el mismo día). La fecha promesa se
+    muestra en la tarjeta pero no adelanta tareas. Sin fecha (dato viejo) va al final de su nivel."""
+    return (p["prioridadNumerica"], p["fecha"] is None, p["fecha"] or "", p["id"])
 
 
 def _mismo_usuario(a, b) -> bool:

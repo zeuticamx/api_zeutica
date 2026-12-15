@@ -3,8 +3,10 @@ from pydantic import BaseModel, Field, StrictInt
 from fastapi import APIRouter, Depends, HTTPException
 from typing import List
 from decimal import Decimal
+import base64
 import datetime
 import os
+from types import SimpleNamespace
 from servicios import mov_reg
 from dotenv import load_dotenv
 from typing import Optional
@@ -14,11 +16,14 @@ from servicios.errores_db import detalle_error_db
 from servicios import cotizacion_cancelacion as cancelacion
 from servicios import cotizacion_seguimiento as seguimiento_cat
 from servicios import skydropx_envios
-from servicios.permisos import usuario_autenticado, es_gerencia, requerir_gerencia
+from servicios import cotizacion_duplicado_logica as duplicado
+from servicios.pdf_cotizacion import generar_pdf_cotizacion
+from servicios.permisos import usuario_autenticado, es_gerencia, requerir_gerencia, NIVEL_DEVELOPER, nivel_usuario
 from servicios import ordenes_venta_db
 from servicios import cotizacion_seguimiento_volcado as seguimiento_volcado
 from servicios import ordenes_venta_logica
 from routers.crm import hoy_mx
+from routers.genera_cotizacion import obtener_nombre_asesor
 
 router =APIRouter(tags=["/cotizaciones"],responses={404: {"Mensaje":"No encontrado"}})
 load_dotenv() # Cargar credenciales .env
@@ -41,6 +46,9 @@ class ItemCotizacion(BaseModel):
     cantidad: int
     precio_unitario: float
     total_linea: float
+    # Lista de precios usada al cotizar (precio | precio_2 | precio_3). Opcional: las
+    # cotizaciones viejas no la tienen y el duplicado cae a Precio A.
+    lista_precio: Optional[str] = None
 
 class CotizacionSchema(BaseModel):
     codigo_cotizacion: str
@@ -59,6 +67,9 @@ class CotizacionSchema(BaseModel):
     pdf: str
     # Cliente del catálogo al que se liga la cotización (opcional; entero >= 1 que exista).
     cliente_id: Optional[StrictInt] = Field(default=None, ge=1)
+    # % de descuento que traía la cotización (0–100). Solo lo usa el duplicado para
+    # reaplicarlo sobre los precios vigentes.
+    descuento_porcentaje: Optional[float] = None
     items: List[ItemCotizacion]
 
 @router.get("/cotizaciones/nuevo-codigo")
@@ -696,6 +707,170 @@ async def reactivar_cotizacion(codigo_cotizacion: str, usuario: str = Depends(us
         connection.rollback()
         print(f"Error BD al reactivar cotización: {err}")
         raise HTTPException(status_code=500, detail=detalle_error_db(err, "Error BD"))
+    finally:
+        connection.close()
+
+
+def _avisar_telegram(mensaje: str) -> None:
+    """Manda el aviso sin bloquear la respuesta. Se aísla para poder sustituirlo en pruebas."""
+    asyncio.create_task(send_telegram_alert(mensaje))
+
+
+def _productos_de_items(cursor, items) -> dict:
+    """Precios vigentes (A/B/C) de los SKU de las líneas, por SKU normalizado. Trae también los
+    eliminados: la lógica pura decide omitirlos con su motivo."""
+    skus = sorted({duplicado.clave_sku(i.get("sku")) for i in items} - {""})
+    if not skus:
+        return {}
+    marcadores = ", ".join(["%s"] * len(skus))
+    cursor.execute(
+        "SELECT sku, nombre, precio, precio_2, precio_3, eliminado FROM productos "
+        f"WHERE UPPER(TRIM(sku)) IN ({marcadores})",
+        tuple(skus),
+    )
+    return {duplicado.clave_sku(f.get("sku")): f for f in cursor.fetchall() or []}
+
+
+def _cliente_vigente(cursor, cliente_id):
+    """(cliente_id vigente | None, aviso | None): un cliente eliminado no bloquea la copia."""
+    if not cliente_id:
+        return None, None
+    cursor.execute("SELECT id FROM clientes WHERE id = %s AND eliminado = 0", (cliente_id,))
+    if cursor.fetchone():
+        return int(cliente_id), None
+    return None, "El cliente de la cotización ya no existe o fue eliminado: la copia queda sin cliente ligado"
+
+
+@router.post("/cotizaciones/{codigo_cotizacion}/duplicar")
+async def duplicar_cotizacion(codigo_cotizacion: str, simular: bool = True,
+                              usuario: str = Depends(usuario_autenticado)):
+    """
+    Duplica una cotización recotizando cada línea con el **precio vigente** de `productos`
+    (la lista A/B/C que se usó) y su % de descuento. Cualquier sesión; `developer` es solo
+    lectura (403). Se puede duplicar en cualquier estado: la copia nace independiente (no
+    vendida, sin factura, sin guías ni seguimiento) y a nombre de quien duplica.
+
+    `simular=true` (por defecto) no escribe nada: devuelve el plan con precios anteriores y
+    nuevos, líneas omitidas (SKU inexistente o eliminado) y totales. `simular=false` asigna
+    folio, genera y guarda el PDF, inserta maestro + items, deja `mov_reg` y avisa por Telegram.
+    Un producto sin precio vigente conserva el precio anterior y se avisa. La cotización
+    original nunca se modifica.
+    """
+    if nivel_usuario(usuario) == NIVEL_DEVELOPER:
+        raise HTTPException(status_code=403, detail="Developer solo puede consultar; no puede duplicar cotizaciones")
+
+    connection = get_db_connection()
+    try:
+        with connection.cursor(dictionary=True) as cursor:
+            cursor.execute(
+                "SELECT * FROM cotizaciones WHERE codigo_cotizacion = %s ORDER BY id DESC LIMIT 1",
+                (codigo_cotizacion,))
+            original = cursor.fetchone()
+            if not original:
+                raise HTTPException(status_code=404, detail=f"Cotización {codigo_cotizacion} no encontrada")
+
+            cursor.execute(
+                "SELECT * FROM cotizacion_items WHERE cotizacion_id = %s ORDER BY id",
+                (original["id"],))
+            items = cursor.fetchall() or []
+
+            plan = duplicado.plan_duplicado(original, items, _productos_de_items(cursor, items))
+            cliente_id, aviso_cliente = _cliente_vigente(cursor, original.get("cliente_id"))
+            if aviso_cliente:
+                plan["avisos"].append(aviso_cliente)
+
+        respuesta = {
+            "simulacion": simular,
+            "original": duplicado.resumen_original(original),
+            "cliente_id": cliente_id,
+            "items": plan["items"],
+            "omitidas": plan["omitidas"],
+            "descuento_porcentaje": plan["descuento_porcentaje"],
+            "descuento_monto": plan["descuento_monto"],
+            "subtotal": plan["subtotal"],
+            "costo_envio": plan["costo_envio"],
+            "iva": plan["iva"],
+            "total": plan["total"],
+            "avisos": plan["avisos"],
+        }
+
+        if simular:
+            return respuesta
+        if not plan["items"]:
+            raise HTTPException(status_code=409, detail="Ningún producto de la cotización se puede volver a cotizar")
+
+        # El folio, el PDF y el INSERT van después de calcular todo: si algo falla no hay copia.
+        codigo_nuevo = generar_nuevo_codigo(connection)
+        nueva = SimpleNamespace(
+            codigo_cotizacion=codigo_nuevo,
+            empresa=original.get("empresa") or "",
+            atencion=original.get("atencion") or "",
+            email=original.get("email") or "",
+            domicilio=original.get("domicilio") or "",
+            telefono=original.get("telefono") or "",
+            subtotal=plan["subtotal"],
+            iva=plan["iva"],
+            total=plan["total"],
+            costo_envio=plan["costo_envio"],
+            forma_pago=original.get("forma_pago") or "",
+            metodo_pago=original.get("metodo_pago"),
+            comentarios=original.get("comentarios") or "",
+            usuario=usuario,
+            pdf=None,
+            cliente_id=cliente_id,
+            descuento_porcentaje=plan["descuento_porcentaje"],
+            descuento_monto=plan["descuento_monto"],
+            asesor_pdf=obtener_nombre_asesor(connection, usuario),
+            items=[
+                SimpleNamespace(
+                    sku=f["sku"],
+                    nombre_producto=f["nombre_producto"],
+                    cantidad=f["cantidad"],
+                    precio_unitario=f["precio_nuevo"],
+                    total_linea=f["total_linea"],
+                    lista_precio=f["lista_precio"],
+                )
+                for f in plan["items"]
+            ],
+        )
+        pdf_bytes = generar_pdf_cotizacion(nueva)
+        nueva.pdf = base64.b64encode(pdf_bytes).decode("ascii")
+        cotizacion_id = guardar_cotizacion_db(connection, nueva)
+
+        mov_reg.registrar_movimiento(
+            usuario,
+            f"Duplicó la cotización {codigo_cotizacion} como {codigo_nuevo} con el precio vigente",
+            "Cotizaciones",
+        )
+
+        message = (
+            f"📋 <b>Cotización duplicada</b>\n\n"
+            f"• <b>Código:</b> <code>{html.escape(str(codigo_nuevo))}</code>\n"
+            f"• <b>Origen:</b> {html.escape(str(codigo_cotizacion))}\n"
+            f"• <b>Cliente:</b> {html.escape(str(nueva.empresa))}\n"
+            f"• <b>Total:</b> <b>${nueva.total:,.2f}</b>\n"
+            f"• <b>Usuario:</b> {html.escape(str(usuario))}"
+        )
+        _avisar_telegram(message)
+
+        respuesta.update({
+            "simulacion": False,
+            "status": "success",
+            "codigo_cotizacion": codigo_nuevo,
+            "id": cotizacion_id,
+        })
+        return respuesta
+
+    except HTTPException:
+        raise
+    except mysql.connector.Error as err:
+        connection.rollback()
+        print(f"Error BD al duplicar cotización: {err}")
+        raise HTTPException(status_code=500, detail=detalle_error_db(err, "Error BD"))
+    except Exception as e:
+        connection.rollback()
+        print(f"Error inesperado al duplicar cotización: {e}")
+        raise HTTPException(status_code=500, detail=detalle_error_db(e, "Error interno del servidor"))
     finally:
         connection.close()
 

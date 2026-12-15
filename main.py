@@ -196,6 +196,12 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         print(f"❌ No se pudo asegurar la columna cliente_id de cotizaciones: {e}")
 
+    # Duplicado con precio vigente: % de descuento (cotizaciones) y lista de precios (items).
+    try:
+        cotizacion_service.asegurar_columnas_duplicado()
+    except Exception as e:
+        print(f"❌ No se pudieron asegurar las columnas del duplicado de cotizaciones: {e}")
+
     # Columna usuario en devoluciones (auditoría de inventario).
     try:
         from routers.productos import asegurar_columnas_devolucion

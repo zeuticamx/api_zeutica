@@ -29,6 +29,7 @@ def test_libro_contiene_filas_etiquetas_y_texto_seguro():
         "tipo": "llamada", "resultado": "contesto", "notas": "=HYPERLINK(\"x\")",
         "proxima_accion": "Llamar", "proxima_fecha": date(2026, 10, 9),
         "seguimiento_cerrado": 0, "etapa": "en_seguimiento",
+        "cotizacion_codigo": "ZTC-7",
     }]
     datos = ex.construir_libro(filas, date(2026, 10, 1), date(2026, 10, 19), datetime(2026, 10, 19, 9, 0), RESULTADOS)
     ws = openpyxl.load_workbook(io.BytesIO(datos)).active
@@ -37,6 +38,7 @@ def test_libro_contiene_filas_etiquetas_y_texto_seguro():
     assert fila[1:5] == ["ana", "Cliente Ana", "Llamada", "Contestó"]
     assert fila[5] == "'=HYPERLINK(\"x\")"
     assert fila[8] == "Pendiente" and fila[9] == "En seguimiento"
+    assert fila[10] == "ZTC-7"
     assert "1 interacciones" in ws["A2"].value
 
 

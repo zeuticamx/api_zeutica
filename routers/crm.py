@@ -556,7 +556,7 @@ async def crm_cliente_ficha(cliente_id: int, usuario: str = Depends(usuario_aute
             raise HTTPException(status_code=404, detail="Cliente no encontrado")
         puede_editar = bool(puede_operar_cliente(usuario, vendedor_efectivo(fila)))
         cursor.execute(
-            """SELECT id, vendedor, tipo, fecha, resultado, notas, proxima_accion, proxima_fecha, seguimiento_cerrado
+            """SELECT id, vendedor, tipo, fecha, resultado, notas, proxima_accion, proxima_fecha, seguimiento_cerrado, cotizacion_codigo
                FROM crm_interacciones WHERE cliente_id = %s AND eliminado = 0
                ORDER BY fecha DESC, id DESC LIMIT 20""",
             (cliente_id,),
@@ -691,6 +691,8 @@ async def crm_registrar_interaccion(datos: InteraccionNueva, usuario: str = Depe
     interacción es el seguimiento. Opcionalmente cambia la etapa en la misma captura.
     Con `cotizacion_codigo` la interacción da seguimiento a esa cotización: solo se cierran los
     seguimientos de ese folio (no los demás del cliente) y, si la cotización no tenía cliente, se liga.
+    Sin folio es una interacción general del cliente: cierra solo los seguimientos generales
+    (los que no están atados a una cotización), para no tumbar los pendientes de cada cotización.
     """
     conn = get_db_connection()
     cursor = conn.cursor(dictionary=True)
@@ -708,7 +710,8 @@ async def crm_registrar_interaccion(datos: InteraccionNueva, usuario: str = Depe
             )
         else:
             cursor.execute(
-                "UPDATE crm_interacciones SET seguimiento_cerrado = 1, version = version + 1 WHERE cliente_id = %s AND seguimiento_cerrado = 0 AND eliminado = 0",
+                "UPDATE crm_interacciones SET seguimiento_cerrado = 1, version = version + 1 "
+                "WHERE cliente_id = %s AND cotizacion_codigo IS NULL AND seguimiento_cerrado = 0 AND eliminado = 0",
                 (datos.cliente_id,),
             )
         cerrados = cursor.rowcount
@@ -800,7 +803,7 @@ async def crm_bitacora(
             where.append(frag)
             params += vals
         busqueda = crm_busqueda.fragmento_busqueda(
-            q, ["c.nombre", "c.empresa", "i.notas", "i.proxima_accion"])
+            q, ["c.nombre", "c.empresa", "i.notas", "i.proxima_accion", "i.cotizacion_codigo"])
         if busqueda:
             where.append(busqueda[0])
             params += busqueda[1]
@@ -813,6 +816,7 @@ async def crm_bitacora(
         cursor.execute(
             f"""SELECT i.id, i.cliente_id, c.nombre AS cliente, i.vendedor, i.tipo, i.fecha, i.resultado,
                        i.notas, i.proxima_accion, i.proxima_fecha, i.seguimiento_cerrado,
+                       i.cotizacion_codigo,
                        i.version, i.editado_por, i.fecha_editado
                 FROM crm_interacciones i LEFT JOIN clientes c ON c.id = i.cliente_id
                 WHERE {filtro}
@@ -855,7 +859,8 @@ async def crm_exportar_bitacora(
     try:
         cursor.execute(
             f"""SELECT i.fecha, i.vendedor, c.nombre AS cliente, i.tipo, i.resultado, i.notas,
-                       i.proxima_accion, i.proxima_fecha, i.seguimiento_cerrado, cc.etapa
+                       i.proxima_accion, i.proxima_fecha, i.seguimiento_cerrado, cc.etapa,
+                       i.cotizacion_codigo
                 FROM crm_interacciones i
                 LEFT JOIN clientes c ON c.id = i.cliente_id
                 LEFT JOIN crm_cartera cc ON cc.cliente_id = i.cliente_id
@@ -1012,7 +1017,7 @@ async def crm_seguimientos(
         where.append(frag)
         params += vals
     busqueda = crm_busqueda.fragmento_busqueda(
-        q, ["c.nombre", "c.empresa", "i.proxima_accion", "i.notas", "CAST(c.telefono AS CHAR)", "c.email"])
+        q, ["c.nombre", "c.empresa", "i.proxima_accion", "i.notas", "CAST(c.telefono AS CHAR)", "c.email", "i.cotizacion_codigo"])
     if busqueda:
         where.append(busqueda[0])
         params += busqueda[1]
@@ -1023,7 +1028,7 @@ async def crm_seguimientos(
         cursor.execute(
             f"""SELECT i.id, i.cliente_id, c.nombre AS cliente, c.empresa, c.telefono, c.email,
                        {dueno} AS vendedor, i.vendedor AS autor, i.tipo, i.fecha, i.resultado, i.notas,
-                       i.proxima_accion, i.proxima_fecha, cc.etapa,
+                       i.proxima_accion, i.proxima_fecha, cc.etapa, i.cotizacion_codigo,
                        i.version, i.editado_por, i.fecha_editado
                 FROM crm_interacciones i
                 LEFT JOIN clientes c ON c.id = i.cliente_id
@@ -1140,7 +1145,7 @@ async def crm_agenda(
                 p_seg.append(vendedor)
             cursor.execute(
                 f"""SELECT i.id AS seguimiento_id, i.cliente_id, c.nombre AS cliente,
-                           {dueno} AS vendedor, i.tipo,
+                           {dueno} AS vendedor, i.tipo, i.cotizacion_codigo,
                            i.proxima_accion AS titulo, i.notas AS descripcion,
                            i.proxima_fecha, cc.etapa, i.version, i.editado_por, i.fecha_editado
                     FROM crm_interacciones i

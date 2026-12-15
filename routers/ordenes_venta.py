@@ -14,9 +14,10 @@ from servicios import mov_reg
 from servicios.telegram.notificacion import send_telegram_alert
 from servicios import ordenes_venta_db as db
 from servicios import ordenes_venta_logica as logica
+from servicios import ubicacion_oficina
 from servicios.errores_db import detalle_error_db
 from servicios.pendientes_tiempo_logica import ahora_mx
-from servicios.permisos import NIVEL_DEVELOPER, nivel_usuario, usuario_autenticado
+from servicios.permisos import NIVEL_DEVELOPER, nivel_usuario, requerir_gerencia, usuario_autenticado
 
 load_dotenv()
 
@@ -306,3 +307,107 @@ def firma_de_la_orden(folio: str, usuario: str = Depends(usuario_autenticado)):
 @router.patch("/ordenes-venta/{folio}/entregada-mostrador")
 def entregada_mostrador(folio: str, datos: Marca, usuario: str = Depends(usuario_autenticado)):
     return _aplicar_marca(folio, "entregada_mostrador", "Entregada en mostrador", datos.valor, usuario)
+
+
+# ---------- Cancelar la venta de una orden (solo gerencia) ----------
+
+class CancelacionVenta(BaseModel):
+    motivo: Optional[str] = None
+
+
+async def _avisar_cancelacion(folio: str, id_ventas, cliente, total, motivo, usuario: str, guias_activas: int):
+    """Telegram + campana, después del commit; un fallo aquí no afecta lo ya cancelado."""
+    try:
+        mensaje = (
+            f"🚫 <b>Venta cancelada</b>\n\n"
+            f"• <b>Orden:</b> <code>{html.escape(folio)}</code>\n"
+            f"• <b>Venta:</b> {html.escape(str(id_ventas))}\n"
+            f"• <b>Cliente:</b> {html.escape(str(cliente or '—'))}\n"
+            f"• <b>Total:</b> ${float(total or 0):,.2f}\n"
+            f"• <b>Motivo:</b> {html.escape(str(motivo or '—'))}\n"
+            f"• <b>Usuario:</b> {html.escape(usuario)}\n"
+            + (f"• <b>Guías activas sin cancelar:</b> {guias_activas}" if guias_activas else "")
+        )
+        await send_telegram_alert(mensaje)
+    except Exception as err:
+        print(f"Venta de {folio} cancelada, pero falló el aviso de Telegram: {err}")
+    try:
+        from servicios import notificaciones_service
+        await notificaciones_service.crear_y_notificar_todos(
+            "Venta cancelada",
+            f"Orden {folio} cancelada por {usuario}." + (f" Motivo: {motivo}" if motivo else ""),
+            "warn")
+    except Exception as err:
+        print(f"Venta de {folio} cancelada, pero falló persistir la notificación: {err}")
+
+
+@router.post("/ordenes-venta/{folio}/cancelar")
+async def cancelar_venta(folio: str, datos: CancelacionVenta, tareas: BackgroundTasks,
+                         usuario: str = Depends(requerir_gerencia)):
+    """Cancela la venta de una orden (solo gerencia; developer y ventas reciben 403).
+
+    Es definitiva: pone todas las partidas activas en `cancelada`, repone `productos.stock_bodega` y la
+    tarjeta «Oficina», borra la comisión de la venta y guarda el rastro en `ventas_cancelaciones`.
+    Se bloquea (409) si ya está cancelada, si tiene factura relacionada o si tiene abonos. La cotización
+    de origen sigue vendida (para revenderla, gerencia usa «Reabrir»). Las guías de Skydropx no se cancelan:
+    solo se avisa. El usuario sale del token.
+    """
+    motivo = _a_422(logica.normalizar_motivo, datos.motivo)
+    conn = get_db_connection()
+    cursor = conn.cursor(dictionary=True)
+    cambios_oficina = []
+    try:
+        orden = db.obtener_orden(cursor, folio, bloquear=True)
+        if orden is None:
+            conn.rollback()
+            raise HTTPException(status_code=404, detail="La orden de venta no existe")
+        folio = orden["folio"]
+        id_ventas = str(orden["id_ventas"]).strip()
+        partidas = db.bloquear_partidas(cursor, id_ventas)
+        estado = logica.estado_orden(p.get("estatus") for p in partidas)
+        con_abonos = db.hay_abonos(cursor, id_ventas)
+        bloqueo = logica.motivo_no_cancelable(estado, logica.tiene_factura(partidas), con_abonos)
+        if bloqueo:
+            conn.rollback()
+            raise HTTPException(status_code=409, detail=f"{bloqueo} (orden {folio})")
+
+        movimientos = logica.piezas_por_sku(partidas)
+        sin_producto = db.devolver_stock(cursor, movimientos)
+        for m in movimientos:
+            if m["sku"] in sin_producto:
+                continue  # sin fila en `productos`: no se crea una tarjeta Oficina huérfana
+            cambios_oficina.append(ubicacion_oficina.reponer_oficina(cursor, m["sku"], m["cantidad"]))
+        db.cancelar_partidas(cursor, id_ventas, usuario, motivo, ahora_mx())
+        db.borrar_comision(cursor, id_ventas)
+        conn.commit()
+
+        actual = db.obtener_orden(cursor, folio)
+        resultado = db.armar_ordenes(cursor, [actual], detalle=True)[0]
+    except HTTPException:
+        raise
+    except mysql.connector.Error as err:
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=detalle_error_db(err, "Error de base de datos al cancelar la venta"))
+    finally:
+        cursor.close()
+        conn.close()
+
+    try:
+        mov_reg.registrar_movimiento(
+            usuario, f"Canceló la venta '{id_ventas}' (orden {folio})" + (f": {motivo}" if motivo else ""), "Ventas")
+    except Exception as err:
+        print(f"Venta de {folio} cancelada, pero falló la bitácora: {err}")
+
+    await ubicacion_oficina.procesar_cambios(cambios_oficina, usuario, "cancelación de venta")
+
+    guias_activas = len(logica.guias_activas(resultado.get("guias") or []))
+    avisos = []
+    if guias_activas:
+        avisos.append(f"La cancelación no cancela las {guias_activas} guía(s) de Skydropx ya generadas.")
+    if sin_producto:
+        avisos.append(f"No se encontró el producto de: {', '.join(sin_producto)}; el stock no se repuso.")
+    resultado["avisos"] = avisos
+
+    tareas.add_task(_avisar_cancelacion, folio, id_ventas, resultado.get("cliente"), resultado.get("total"),
+                    motivo, usuario, guias_activas)
+    return resultado

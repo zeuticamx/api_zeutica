@@ -14,9 +14,9 @@ ETIQUETAS_TIPO = {"llamada": "Llamada", "correo": "Correo", "whatsapp": "WhatsAp
 
 ENCABEZADOS = [
     "Fecha", "Vendedor", "Cliente", "Tipo", "Resultado", "Notas",
-    "Próxima acción", "Próxima fecha", "Seguimiento", "Etapa actual",
+    "Próxima acción", "Próxima fecha", "Seguimiento", "Etapa actual", "Cotización",
 ]
-ANCHOS = [18, 14, 30, 12, 16, 50, 30, 14, 14, 18]
+ANCHOS = [18, 14, 30, 12, 16, 50, 30, 14, 14, 18, 16]
 
 _FORMULA = ("=", "+", "-", "@")
 # Caracteres de control que openpyxl rechaza (IllegalCharacterError); \t \n \r sí se permiten.
@@ -76,6 +76,7 @@ def construir_libro(filas, desde: date, hasta: date, generado: datetime, resulta
             f.get("proxima_fecha"),
             _estado_seguimiento(f),
             crm_metricas.ETIQUETAS_ETAPA.get(f.get("etapa"), escapar_celda(f.get("etapa"))),
+            escapar_celda(f.get("cotizacion_codigo")),
         ]
         for col, valor in enumerate(valores, start=1):
             c = ws.cell(row=i, column=col, value=valor)

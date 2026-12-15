@@ -17,6 +17,11 @@ logger = logging.getLogger("zeutica.cotizaciones")
 
 # Indicador en memoria: lo fija asegurar_columna_cliente_id() al arrancar.
 _COLUMNA_CLIENTE_ID = False
+# Indicadores de las columnas del duplicado (lista de precios y descuento); las fija
+# asegurar_columnas_duplicado(). Si el ALTER falla se quedan en False y los INSERT van
+# con la forma vieja (el duplicado sigue funcionando: A / 0 %).
+_COLUMNA_DESCUENTO_PORCENTAJE = False
+_COLUMNA_LISTA_PRECIO = False
 
 
 def get_db_connection():
@@ -31,6 +36,16 @@ def get_db_connection():
 def columna_cliente_id_existe() -> bool:
     """True si cotizaciones.cliente_id existe (la fija el arranque)."""
     return _COLUMNA_CLIENTE_ID
+
+
+def columna_descuento_porcentaje_existe() -> bool:
+    """True si cotizaciones.descuento_porcentaje existe (la fija el arranque)."""
+    return _COLUMNA_DESCUENTO_PORCENTAJE
+
+
+def columna_lista_precio_existe() -> bool:
+    """True si cotizacion_items.lista_precio existe (la fija el arranque)."""
+    return _COLUMNA_LISTA_PRECIO
 
 
 def normalizar_nombre(texto) -> str:
@@ -128,6 +143,81 @@ def asegurar_columna_cliente_id() -> None:
             pass
 
 
+def _columnas_cotizacion(conn) -> set:
+    """Pares (tabla, columna) en minúsculas de cotizaciones y cotizacion_items."""
+    cursor = conn.cursor()
+    try:
+        cursor.execute(
+            "SELECT TABLE_NAME, COLUMN_NAME FROM information_schema.COLUMNS "
+            "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME IN ('cotizaciones', 'cotizacion_items')"
+        )
+        return {(str(t).lower(), str(c).lower()) for t, c in cursor.fetchall()}
+    finally:
+        try:
+            cursor.close()
+        except Exception:
+            pass
+
+
+def asegurar_columnas_duplicado() -> None:
+    """Crea las columnas que necesita el duplicado con precio vigente, cada una por separado:
+
+    - `cotizaciones.descuento_porcentaje` DECIMAL(5,2) NULL: el % de descuento que traía.
+    - `cotizacion_items.lista_precio` VARCHAR(20) NULL: qué lista se usó (precio/precio_2/precio_3).
+
+    Nunca propaga errores (se llama en el lifespan). Si un ALTER falla, su indicador queda en
+    False y el INSERT va sin esa columna; el duplicado funciona igual (Precio A / 0 %).
+    """
+    global _COLUMNA_DESCUENTO_PORCENTAJE, _COLUMNA_LISTA_PRECIO
+    _COLUMNA_DESCUENTO_PORCENTAJE = False
+    _COLUMNA_LISTA_PRECIO = False
+    try:
+        conn = get_db_connection()
+    except Exception:
+        logger.exception("columnas del duplicado de cotizaciones: no hubo conexión")
+        return
+    try:
+        try:
+            existentes = _columnas_cotizacion(conn)
+        except Exception:
+            logger.exception("columnas del duplicado de cotizaciones: no se pudo leer information_schema")
+            return
+
+        if ("cotizaciones", "descuento_porcentaje") not in existentes:
+            try:
+                cursor = conn.cursor()
+                try:
+                    cursor.execute("ALTER TABLE cotizaciones ADD COLUMN descuento_porcentaje DECIMAL(5,2) NULL")
+                finally:
+                    cursor.close()
+                conn.commit()
+            except Exception:
+                logger.exception("columnas del duplicado: no se pudo crear cotizaciones.descuento_porcentaje")
+
+        if ("cotizacion_items", "lista_precio") not in existentes:
+            try:
+                cursor = conn.cursor()
+                try:
+                    cursor.execute("ALTER TABLE cotizacion_items ADD COLUMN lista_precio VARCHAR(20) NULL")
+                finally:
+                    cursor.close()
+                conn.commit()
+            except Exception:
+                logger.exception("columnas del duplicado: no se pudo crear cotizacion_items.lista_precio")
+
+        try:
+            existentes = _columnas_cotizacion(conn)
+            _COLUMNA_DESCUENTO_PORCENTAJE = ("cotizaciones", "descuento_porcentaje") in existentes
+            _COLUMNA_LISTA_PRECIO = ("cotizacion_items", "lista_precio") in existentes
+        except Exception:
+            logger.exception("columnas del duplicado de cotizaciones: no se pudo releer information_schema")
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
 def generar_nuevo_codigo(connection) -> str:
     """
     Calcula el siguiente código consecutivo de cotización (ej: ZTC-273).
@@ -194,40 +284,47 @@ def guardar_cotizacion_db(connection, cot) -> int:
         # Insertar en la tabla principal (Maestro)
         # cliente_id es opcional (getattr: un objeto sin el atributo guarda NULL). Gana sobre
         # `empresa`: no se compara con ella. Si el ALTER del arranque falló, se usa la forma vieja.
-        cliente_id = getattr(cot, "cliente_id", None)
-        valores_maestro = (
+        # descuento_porcentaje (el % que traía la cotización) es solo para el duplicado.
+        columnas = [
+            "codigo_cotizacion", "empresa", "atencion", "email", "domicilio", "telefono",
+            "subtotal", "iva", "total", "costo_envio", "forma_pago", "comentarios", "usuario", "pdf",
+        ]
+        valores = [
             cot.codigo_cotizacion, cot.empresa, cot.atencion, cot.email,
             cot.domicilio, cot.telefono, float(cot.subtotal), float(cot.iva),
-            float(cot.total), float(cot.costo_envio), cot.forma_pago, cot.comentarios, cot.usuario, cot.pdf
-        )
+            float(cot.total), float(cot.costo_envio), cot.forma_pago, cot.comentarios,
+            cot.usuario, cot.pdf,
+        ]
+        if columna_descuento_porcentaje_existe():
+            columnas.append("descuento_porcentaje")
+            descuento = getattr(cot, "descuento_porcentaje", None)
+            valores.append(None if descuento is None else float(descuento))
         if columna_cliente_id_existe():
-            sql_maestro = """
-                INSERT INTO cotizaciones
-                (codigo_cotizacion, empresa, atencion, email, domicilio, telefono, subtotal, iva, total, costo_envio, forma_pago, comentarios, usuario, pdf, cliente_id)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-            """
-            valores_maestro = valores_maestro + (cliente_id,)
-        else:
-            sql_maestro = """
-                INSERT INTO cotizaciones
-                (codigo_cotizacion, empresa, atencion, email, domicilio, telefono, subtotal, iva, total, costo_envio, forma_pago, comentarios, usuario, pdf)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-            """
-        cursor.execute(sql_maestro, valores_maestro)
+            columnas.append("cliente_id")
+            valores.append(getattr(cot, "cliente_id", None))
+        sql_maestro = (
+            f"INSERT INTO cotizaciones ({', '.join(columnas)}) "
+            f"VALUES ({', '.join(['%s'] * len(columnas))})"
+        )
+        cursor.execute(sql_maestro, tuple(valores))
 
         # Id generado para vincular los productos
         cotizacion_id = cursor.lastrowid
 
-        # Insertar los productos de golpe
-        sql_detalle = """
-            INSERT INTO cotizacion_items
-            (cotizacion_id, sku, nombre_producto, cantidad, precio_unitario, total_linea)
-            VALUES (%s, %s, %s, %s, %s, %s)
-        """
-        items_data = [
-            (cotizacion_id, i.sku, i.nombre_producto, i.cantidad, float(i.precio_unitario), float(i.total_linea))
-            for i in cot.items
-        ]
+        # Insertar los productos de golpe. lista_precio (A/B/C) solo si la columna existe.
+        columnas_item = ["cotizacion_id", "sku", "nombre_producto", "cantidad", "precio_unitario", "total_linea"]
+        if columna_lista_precio_existe():
+            columnas_item.append("lista_precio")
+        sql_detalle = (
+            f"INSERT INTO cotizacion_items ({', '.join(columnas_item)}) "
+            f"VALUES ({', '.join(['%s'] * len(columnas_item))})"
+        )
+        items_data = []
+        for i in cot.items:
+            fila = [cotizacion_id, i.sku, i.nombre_producto, i.cantidad, float(i.precio_unitario), float(i.total_linea)]
+            if columna_lista_precio_existe():
+                fila.append(getattr(i, "lista_precio", None) or None)
+            items_data.append(tuple(fila))
         cursor.executemany(sql_detalle, items_data)
 
         connection.commit()

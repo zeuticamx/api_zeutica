@@ -52,6 +52,19 @@ CREATE TABLE IF NOT EXISTS ordenes_venta_contador (
 )
 """
 
+# Rastro de la cancelación de una venta del portal (solo gerencia). Una fila por id_ventas; el UNIQUE
+# es la red contra una doble cancelación. No se toca ventasRegistro con columnas nuevas.
+SQL_TABLA_CANCELACIONES = """
+CREATE TABLE IF NOT EXISTS ventas_cancelaciones (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    id_ventas VARCHAR(50) NOT NULL,
+    usuario VARCHAR(100) NULL,
+    motivo VARCHAR(500) NULL,
+    fecha DATETIME NULL,
+    UNIQUE KEY uq_vc_id_ventas (id_ventas)
+)
+"""
+
 # (tabla, columna, definición, índice a crear junto con la columna o None)
 _COLUMNAS_NUEVAS = (
     ("crm_interacciones", "cotizacion_codigo", "VARCHAR(100) NULL", "idx_crm_inter_cotizacion"),
@@ -82,6 +95,7 @@ def asegurar_tablas_ordenes():
     try:
         cursor.execute(SQL_TABLA_ORDENES)
         cursor.execute(SQL_TABLA_CONTADOR)
+        cursor.execute(SQL_TABLA_CANCELACIONES)
         cursor.execute("INSERT IGNORE INTO ordenes_venta_contador (id, ultimo) VALUES (1, 0)")
         for tabla, columna, definicion, indice in _COLUMNAS_NUEVAS:
             cursor.execute(
@@ -263,7 +277,7 @@ def datos_relacionados(cursor, ordenes) -> dict:
     partidas y abonos por id_ventas, guías y cotización por folio. Nunca trae el PDF de la cotización."""
     ids = sorted({str(o["id_ventas"]).strip() for o in ordenes})
     codigos = sorted({o["cotizacion_codigo"] for o in ordenes if o.get("cotizacion_codigo")})
-    partidas, abonos, guias, cots = {}, {}, {}, {}
+    partidas, abonos, guias, cots, cancelaciones = {}, {}, {}, {}, {}
     if ids:
         cursor.execute(
             "SELECT v.id, TRIM(CAST(v.id_ventas AS CHAR)) AS id_ventas, v.sku, v.producto, v.cantidad, v.precio, "
@@ -281,6 +295,13 @@ def datos_relacionados(cursor, ordenes) -> dict:
         )
         for a in cursor.fetchall():
             abonos.setdefault(str(a["id_ventas"]).strip(), []).append(a["saldo_abonado"])
+        cursor.execute(
+            "SELECT TRIM(c.id_ventas) AS id_ventas, c.usuario, c.motivo, c.fecha FROM ventas_cancelaciones c "
+            f"WHERE TRIM(c.id_ventas) IN ({_marcas(len(ids))})",
+            tuple(ids),
+        )
+        for c in cursor.fetchall():
+            cancelaciones[str(c["id_ventas"]).strip()] = c
     if codigos:
         cursor.execute(
             "SELECT g.id, g.codigo_cotizacion, g.numero_envio, g.carrier, g.tracking_number, g.estatus "
@@ -298,7 +319,8 @@ def datos_relacionados(cursor, ordenes) -> dict:
         )
         for c in cursor.fetchall():
             cots[normalizar_folio_cotizacion(c["codigo_cotizacion"])] = c
-    return {"partidas": partidas, "abonos": abonos, "guias": guias, "cotizaciones": cots}
+    return {"partidas": partidas, "abonos": abonos, "guias": guias, "cotizaciones": cots,
+            "cancelaciones": cancelaciones}
 
 
 def armar_ordenes(cursor, ordenes, detalle=False) -> list:
@@ -314,6 +336,7 @@ def armar_ordenes(cursor, ordenes, detalle=False) -> list:
             datos["guias"].get(cod, []) if cod else [],
             datos["cotizaciones"].get(cod) if cod else None,
             detalle=detalle,
+            cancelacion=datos["cancelaciones"].get(idv),
         ))
     return resultado
 
@@ -394,3 +417,57 @@ def liberar_cotizacion_viva(cursor, codigo) -> None:
         "UPDATE ordenes_venta SET cotizacion_viva = NULL WHERE cotizacion_codigo = %s AND cotizacion_viva IS NOT NULL",
         (codigo,),
     )
+
+
+# ---------- Cancelación de la venta (solo gerencia) ----------
+
+def bloquear_partidas(cursor, id_ventas) -> list:
+    """Partidas de la venta con `FOR UPDATE`, ordenadas por SKU (mismo orden que las ventas: sin deadlocks)."""
+    cursor.execute(
+        "SELECT v.id, v.sku, v.producto, v.cantidad, v.estatus, v.facturable, v.facturada, v.factura, "
+        "v.nombreComprador, v.precio, v.total, v.fecha, v.fecha_registro, v.condicion_pago, v.saldo_pendiente "
+        "FROM ventasRegistro v WHERE TRIM(CAST(v.id_ventas AS CHAR)) = %s ORDER BY v.sku, v.id FOR UPDATE",
+        (str(id_ventas).strip(),),
+    )
+    return list(cursor.fetchall())
+
+
+def hay_abonos(cursor, id_ventas) -> bool:
+    """True si la venta ya tiene algún abono (la cancelación se bloquea: hay dinero cobrado)."""
+    cursor.execute(
+        "SELECT 1 FROM abonos a WHERE TRIM(a.id_ventas) = %s AND a.saldo_abonado > 0 LIMIT 1",
+        (str(id_ventas).strip(),),
+    )
+    return bool(cursor.fetchall())
+
+
+def devolver_stock(cursor, movimientos) -> list:
+    """Regresa a bodega las piezas ya agrupadas por SKU. Devuelve los SKU sin producto (no rompe)."""
+    sin_producto = []
+    for m in movimientos:
+        cursor.execute(
+            "UPDATE productos SET stock_bodega = COALESCE(stock_bodega, 0) + %s WHERE sku = %s",
+            (int(m["cantidad"]), m["sku"]),
+        )
+        if cursor.rowcount == 0:
+            sin_producto.append(m["sku"])
+    return sin_producto
+
+
+def cancelar_partidas(cursor, id_ventas, usuario, motivo, ahora) -> None:
+    """Marca `cancelada` todas las partidas activas y guarda el rastro de quién y cuándo."""
+    llave = str(id_ventas).strip()
+    cursor.execute(
+        "UPDATE ventasRegistro SET estatus = 'cancelada' "
+        "WHERE TRIM(CAST(id_ventas AS CHAR)) = %s AND estatus = 'activa'",
+        (llave,),
+    )
+    cursor.execute(
+        "INSERT INTO ventas_cancelaciones (id_ventas, usuario, motivo, fecha) VALUES (%s, %s, %s, %s)",
+        (llave, usuario, motivo, ahora),
+    )
+
+
+def borrar_comision(cursor, id_ventas) -> None:
+    """Quita la comisión congelada de esa venta (el vínculo CRM `venta_seguimiento` se conserva)."""
+    cursor.execute("DELETE FROM comisiones_ventas WHERE id_ventas = %s", (str(id_ventas).strip(),))

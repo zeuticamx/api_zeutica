@@ -163,23 +163,29 @@ def mp(monkeypatch):
     return monkeypatch
 
 
-def test_cola_ordena_y_oculta(mp):
+def test_cola_ordena_por_prioridad_y_llegada(mp):
+    # Jerarquía: alta -> media -> baja y, dentro de cada nivel, la que LLEGÓ PRIMERO (fecha de alta).
+    # La fecha promesa ya no ordena: la 3 promete antes que la 2 pero llegó después, así que va después.
     filas = [
-        fila(1, prioridad="baja"),
-        fila(2, prioridad="alta", promesa=date(2026, 11, 1)),
-        fila(3, prioridad="alta", promesa=date(2026, 10, 25)),
-        fila(4, prioridad="alta"),                                         # sin promesa: después de las que sí tienen
+        fila(1, prioridad="baja", fecha=date(2026, 9, 30)),
+        fila(2, prioridad="alta", promesa=date(2026, 11, 1), fecha=date(2026, 10, 5)),
+        fila(3, prioridad="alta", promesa=date(2026, 10, 25), fecha=date(2026, 10, 10)),
+        fila(4, prioridad="alta", fecha=date(2026, 10, 10)),              # empata fecha con la 3: desempata el id
         fila(5, prioridad="media", fecha=date(2026, 9, 1)),
         fila(6, prioridad="media", fecha=date(2026, 8, 1)),
-        fila(7, prioridad="alta", visible=date(2026, 10, 25)),            # aún oculta
-        fila(8, prioridad="alta", estado="en proceso"),                    # no es cola
-        fila(9, prioridad="Alta", visible=date(2026, 10, 19)),             # visible justo hoy, mayúscula mezclada
+        fila(7, prioridad="alta", visible=date(2026, 10, 25)),           # aún oculta
+        fila(8, prioridad="alta", estado="en proceso"),                   # no es cola
+        fila(9, prioridad="Alta", visible=date(2026, 10, 19)),            # visible justo hoy, mayúscula mezclada
     ]
     _, c = montar(mp, filas, "gerencia")
     r = c.get("/pendientes")
     assert r.status_code == 200
-    assert [p["id"] for p in r.json()] == [3, 2, 4, 9, 6, 5, 1]   # 4 y 9 empatan en todo: desempata el id
-    assert r.json()[0]["prioridadNumerica"] == 1 and r.json()[0]["fechaPromesa"] == "2026-10-25"
+    assert [p["id"] for p in r.json()] == [9, 2, 3, 4, 6, 5, 1]
+    assert r.json()[0]["prioridadNumerica"] == 1 and r.json()[0]["fechaPromesa"] is None
+    assert r.json()[0]["fecha"] == "2026-10-01"   # la más antigua del nivel alto
+    assert r.json()[1]["fecha"] == "2026-10-05"
+    # La promesa se sigue mostrando aunque no ordene.
+    assert [p["fechaPromesa"] for p in r.json() if p["id"] in (2, 3)] == ["2026-11-01", "2026-10-25"]
 
 
 def test_json_con_los_mismos_campos_que_api_java(mp):

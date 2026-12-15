@@ -140,6 +140,58 @@ def estado_orden(estatus_partidas: Iterable) -> str:
     return "cancelada"
 
 
+# ---------- Cancelación de la venta (solo gerencia) ----------
+# La orden no tiene estado propio: se deriva de ventasRegistro.estatus. Cancelar la venta pone
+# todas sus partidas en 'cancelada' (la orden deja de ser activa) y repone stock. Es definitiva.
+
+MOTIVO_CANCELACION_MAX = 500
+
+
+def normalizar_motivo(motivo) -> Optional[str]:
+    """Trim; vacío = None. Lanza ValueError (→ 422) si pasa del tope."""
+    t = str(motivo).strip() if motivo is not None else ""
+    if not t:
+        return None
+    if len(t) > MOTIVO_CANCELACION_MAX:
+        raise ValueError(f"El motivo admite máximo {MOTIVO_CANCELACION_MAX} caracteres")
+    return t
+
+
+def tiene_factura(partidas: Iterable[dict]) -> bool:
+    """True si alguna partida ya está facturada o trae folio de factura (la cancelación se bloquea)."""
+    for p in partidas or []:
+        if p.get("facturada") or str(p.get("factura") or "").strip():
+            return True
+    return False
+
+
+def motivo_no_cancelable(estado, facturada, tiene_abonos) -> Optional[str]:
+    """Texto del 409 si la venta no se puede cancelar; None si sí se puede."""
+    if estado != "activa":
+        return "La orden ya está cancelada"
+    if facturada:
+        return "La venta tiene factura relacionada; quítala antes de cancelar"
+    if tiene_abonos:
+        return "La venta tiene abonos registrados; resuélvelos antes de cancelar"
+    return None
+
+
+def piezas_por_sku(partidas: Iterable[dict]) -> list:
+    """Suma las cantidades de las partidas activas por SKU, ordenadas por SKU (mismo orden que las
+    ventas, para no provocar deadlocks). Solo incluye cantidades positivas."""
+    totales = {}
+    for p in partidas or []:
+        if str(p.get("estatus") or "").strip().lower() != "activa":
+            continue
+        sku = str(p.get("sku") or "").strip()
+        if not sku:
+            continue
+        cantidad = int(p.get("cantidad") or 0)
+        if cantidad > 0:
+            totales[sku] = totales.get(sku, 0) + cantidad
+    return [{"sku": sku, "cantidad": totales[sku]} for sku in sorted(totales)]
+
+
 # ---------- Envío (R18, R23) ----------
 
 def estatus_texto(estatus) -> Optional[str]:
@@ -359,10 +411,12 @@ def _monto_partida(p: dict) -> Optional[float]:
     return None if cant is None or precio is None else cant * precio
 
 
-def armar_orden(o: dict, partidas, abonos, guias, cot: Optional[dict], detalle: bool = False) -> dict:
+def armar_orden(o: dict, partidas, abonos, guias, cot: Optional[dict], detalle: bool = False,
+                cancelacion: Optional[dict] = None) -> dict:
     """Arma la orden con el esquema de R17 (y R20 si `detalle`). Dato sin valor = None, nunca 0.
     `o` = fila de ordenes_venta; `partidas` = filas de la venta; `abonos` = montos > 0 de ESA venta;
-    `guias` = todas las guías del folio de cotización (activas y canceladas); `cot` = fila de cotización."""
+    `guias` = todas las guías del folio de cotización (activas y canceladas); `cot` = fila de cotización;
+    `cancelacion` = fila de ventas_cancelaciones (o None)."""
     partidas = sorted(partidas or [], key=lambda p: int(p.get("id") or 0))
     guias = list(guias or [])
     primera = partidas[0] if partidas else {}
@@ -416,6 +470,11 @@ def armar_orden(o: dict, partidas, abonos, guias, cot: Optional[dict], detalle: 
         "envio": envio,
         "seguimiento_envio": seguimiento_envio_de(o),
         "flete_cotizado": _num(o.get("flete_cotizado")),
+        "cancelacion": None if not cancelacion else {
+            "por": cancelacion.get("usuario"),
+            "fecha": _fecha_iso(cancelacion.get("fecha")),
+            "motivo": cancelacion.get("motivo") or None,
+        },
     }
     if detalle:
         resultado["factura"]["folios_distintos"] = fac["folios_distintos"]
