@@ -31,6 +31,7 @@ from pydantic import BaseModel, Field, field_validator
 from servicios import crm_busqueda
 from servicios import crm_exportacion
 from servicios import crm_metricas
+from servicios import prospectos_agenda
 from servicios import mov_reg
 from servicios import ordenes_venta_logica
 from servicios.permisos import NIVEL_DEVELOPER, es_gerencia, nivel_usuario, puede_ver_todo, requerir_gerencia, usuario_autenticado
@@ -1025,6 +1026,13 @@ async def crm_seguimientos(
     conn = get_db_connection()
     cursor = conn.cursor(dictionary=True)
     try:
+        # Los prospectos (aún no convertidos) tienen su propio seguimiento pendiente en
+        # prospectos_seguimientos. Van en una lista aparte para no confundirlos con clientes;
+        # el panel suma ambos en los contadores. Se consulta antes del CRM para que la última
+        # consulta ejecutada siga siendo la de crm_interacciones (compatibilidad con pruebas).
+        hasta = hoy + timedelta(days=DIAS_PROXIMOS)
+        filas_prosp = prospectos_agenda.pendientes(
+            cursor, vendedor=vendedor, tipos=list(tipo) if tipo else None, hasta=hasta, q=q)
         cursor.execute(
             f"""SELECT i.id, i.cliente_id, c.nombre AS cliente, c.empresa, c.telefono, c.email,
                        {dueno} AS vendedor, i.vendedor AS autor, i.tipo, i.fecha, i.resultado, i.notas,
@@ -1038,11 +1046,13 @@ async def crm_seguimientos(
             tuple(params),
         )
         resultado = crm_metricas.agrupar_seguimientos(cursor.fetchall(), hoy)
+        resultado["prospectos"] = crm_metricas.agrupar_seguimientos(filas_prosp, hoy)
         if estado:  # se aplica tras agrupar: mismas fronteras; el grupo descartado queda vacío y cuenta 0
-            for grupo in ("vencidos", "hoy", "proximos"):
-                if grupo not in estado:
-                    resultado[grupo] = []
-                    resultado["totales"][grupo] = 0
+            for bloque in (resultado, resultado["prospectos"]):
+                for grupo in ("vencidos", "hoy", "proximos"):
+                    if grupo not in estado:
+                        bloque[grupo] = []
+                        bloque["totales"][grupo] = 0
         resultado["fecha"] = hoy.isoformat()
         return resultado
     except mysql.connector.Error as err:
@@ -1113,6 +1123,11 @@ async def crm_agenda(
     conn = get_db_connection()
     cursor = conn.cursor(dictionary=True)
     try:
+        prospectos_pend = []
+        if incluir_seguimientos:
+            # Se consulta antes de eventos para conservar el orden de consultas previo (eventos y luego CRM).
+            prospectos_pend = prospectos_agenda.pendientes(
+                cursor, vendedor=vendedor, tipos=list(tipo) if tipo else None, desde=desde, hasta=hasta)
         where = ["e.eliminado = 0", "e.inicio >= %s", "e.inicio < %s"]
         params: list = [ini_dt, fin_dt]
         if vendedor:
@@ -1157,7 +1172,7 @@ async def crm_agenda(
             )
             seguimientos = cursor.fetchall()
         return {"desde": desde.isoformat(), "hasta": hasta.isoformat(),
-                "eventos": eventos, "seguimientos": seguimientos}
+                "eventos": eventos, "seguimientos": seguimientos, "prospectos": prospectos_pend}
     except mysql.connector.Error as err:
         _error_db(conn, err, "agenda")
     finally:

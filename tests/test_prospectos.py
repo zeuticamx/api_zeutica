@@ -314,3 +314,62 @@ def test_listado_ficha_y_conversion_ignoran_seguimientos_eliminados(client, db):
     assert listado.count("s.eliminado = 0") == 2
     assert "eliminado = 0" in db.consultas("SELECT id, vendedor, tipo, fecha, resultado")[0][0]
     assert "eliminado = 0" in db.consultas("SELECT vendedor, tipo, fecha")[0][0]
+
+
+# ---------- Editar / reprogramar / cerrar seguimiento (PATCH) ----------
+
+
+def _futura(dias=5):
+    from datetime import timedelta
+    return (prospectos.hoy_mx() + timedelta(days=dias)).isoformat()
+
+
+def test_dueno_reprograma_seguimiento_de_su_prospecto(client, db):
+    r = client.patch("/prospectos/1/seguimientos/10", json={"proxima_fecha": _futura()}, headers=ANA)
+    assert r.status_code == 200
+    assert r.json()["actualizados"] == ["proxima_fecha"]
+    q, p = db.consultas("UPDATE prospectos_seguimientos SET")[0]
+    assert "proxima_fecha = %s" in q and "prospecto_id = %s" in q and "eliminado = 0" in q
+    assert p[0].isoformat() == _futura() and p[1:] == (10, 1)
+    assert db.commits == 1
+    assert any(m[0] == "ana" and "Editó un seguimiento (llamada)" in m[1] and m[2] == "Prospectos" for m in db.movimientos)
+
+
+def test_cerrar_y_editar_texto_de_seguimiento_de_prospecto(client, db):
+    r = client.patch("/prospectos/1/seguimientos/10",
+                     json={"seguimiento_cerrado": True, "notas": "  pidió precio  ", "proxima_accion": "  llamar  "},
+                     headers=ANA)
+    assert r.status_code == 200
+    assert set(r.json()["actualizados"]) == {"seguimiento_cerrado", "notas", "proxima_accion"}
+    q, p = db.consultas("UPDATE prospectos_seguimientos SET")[0]
+    asignaciones = q.split(" SET ")[1].split(" WHERE ")[0].split(", ")
+    columnas = [a.replace(" = %s", "") for a in asignaciones]
+    assert dict(zip(columnas, p[:-2])) == {
+        "seguimiento_cerrado": 1, "notas": "pidió precio", "proxima_accion": "llamar",
+    }
+    assert p[-2:] == (10, 1)
+
+
+def test_programar_seguimiento_de_prospecto_en_fecha_pasada_da_422(client, db):
+    ayer = (prospectos.hoy_mx() - __import__("datetime").timedelta(days=1)).isoformat()
+    r = client.patch("/prospectos/1/seguimientos/10", json={"proxima_fecha": ayer}, headers=ANA)
+    assert r.status_code == 422
+    assert db.consultas("UPDATE prospectos_seguimientos SET") == []
+    assert db.commits == 0
+
+
+def test_editar_seguimiento_de_prospecto_sin_campos_da_422(client, db):
+    assert client.patch("/prospectos/1/seguimientos/10", json={}, headers=ANA).status_code == 422
+    assert db.consultas("UPDATE") == []
+
+
+def test_editar_seguimiento_ajeno_da_403_y_gerencia_si_puede(client, db):
+    assert client.patch("/prospectos/1/seguimientos/10", json={"notas": "x"}, headers=LUIS).status_code == 403
+    assert db.consultas("UPDATE prospectos_seguimientos SET") == []
+    assert client.patch("/prospectos/1/seguimientos/10", json={"notas": "x"}, headers=GER).status_code == 200
+
+
+def test_editar_seguimiento_inexistente_da_404_y_convertido_da_409(client, db):
+    assert client.patch("/prospectos/1/seguimientos/999", json={"notas": "x"}, headers=ANA).status_code == 404
+    assert client.patch("/prospectos/3/seguimientos/10", json={"notas": "x"}, headers=ANA).status_code == 409
+    assert db.consultas("UPDATE prospectos_seguimientos SET") == []

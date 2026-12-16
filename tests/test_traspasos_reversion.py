@@ -33,17 +33,22 @@ def test_dias_reversion_lee_env_y_cae_a_15(monkeypatch):
         assert logica.dias_reversion() == 15
 
 
-def test_plan_reversion_baja_y_clean():
+def test_plan_reversion_baja_clean_y_fba():
     p = logica.plan_reversion("BAJA", -5)
     assert p == {"tipo": "BAJA", "piezas": 5, "sumar_bodega": 5, "restar_clean": 0,
                  "almacen_rev": "REV-BAJA", "cantidad_rev": 5}
     p = logica.plan_reversion(" clean ", 8)
     assert p["tipo"] == "CLEAN" and p["restar_clean"] == 8 and p["cantidad_rev"] == -8
+    p = logica.plan_reversion(" fba ", -4)
+    assert p == {"tipo": "FBA", "piezas": 4, "sumar_bodega": 4, "restar_clean": 0,
+                 "almacen_rev": "REV-FBA", "cantidad_rev": 4}
     # Reversiones, almacén viejo o signo incoherente: no revertibles.
     assert logica.plan_reversion("REV-BAJA", 5) is None
+    assert logica.plan_reversion("REV-FBA", 4) is None
     assert logica.plan_reversion("REV-CLEAN", -5) is None
     assert logica.plan_reversion("CEDIS", 5) is None
     assert logica.plan_reversion("BAJA", 5) is None
+    assert logica.plan_reversion("FBA", 4) is None
     assert logica.plan_reversion("CLEAN", -5) is None
     assert logica.plan_reversion(None, 5) is None
 
@@ -51,9 +56,13 @@ def test_plan_reversion_baja_y_clean():
 def test_es_revertible_combina_tipo_plazo_y_reversion_previa():
     reciente = AHORA - timedelta(days=2)
     assert logica.es_revertible("BAJA", -1, reciente, AHORA, False, 15) is True
+    assert logica.es_revertible("FBA", -1, reciente, AHORA, False, 15) is True
     assert logica.es_revertible("BAJA", -1, reciente, AHORA, True, 15) is False
+    assert logica.es_revertible("FBA", -1, reciente, AHORA, True, 15) is False
     assert logica.es_revertible("BAJA", -1, AHORA - timedelta(days=20), AHORA, False, 15) is False
+    assert logica.es_revertible("FBA", -1, AHORA - timedelta(days=20), AHORA, False, 15) is False
     assert logica.es_revertible("REV-BAJA", 1, reciente, AHORA, False, 15) is False
+    assert logica.es_revertible("REV-FBA", 1, reciente, AHORA, False, 15) is False
 
 
 # ---------- Endpoints ----------
@@ -124,6 +133,7 @@ class FakeDB:
             2: {"id": 2, "sku": "B", "cantidad": 8, "almacen": "CLEAN", "usuario": "luis", "fecha_registro": AHORA - timedelta(days=1)},
             3: {"id": 3, "sku": "A", "cantidad": -2, "almacen": "BAJA", "usuario": "luis", "fecha_registro": AHORA - timedelta(days=16)},
             4: {"id": 4, "sku": "A", "cantidad": 5, "almacen": "REV-BAJA", "usuario": "ana", "fecha_registro": AHORA - timedelta(days=1)},
+            5: {"id": 5, "sku": "A", "cantidad": -4, "almacen": "FBA", "usuario": "luis", "fecha_registro": AHORA - timedelta(days=2)},
         }
         self.productos = {
             "A": {"stock_bodega": 10, "stock_clean": 0, "eliminado": 0},
@@ -229,6 +239,17 @@ def test_motivo_demasiado_largo_da_422(client, db):
     assert client.post("/traspasos/1/revertir", json={"motivo": "x" * 501}).status_code == 422
 
 
+def test_revertir_fba_devuelve_piezas_y_deja_fila_rev_fba(client, db):
+    r = client.post("/traspasos/5/revertir")
+    assert r.status_code == 200
+    assert r.json()["tipo"] == "FBA" and r.json()["cantidad"] == 4
+    assert db.productos["A"]["stock_bodega"] == 14 and db.productos["A"]["stock_clean"] == 0
+    comp = db.movimientos[max(db.movimientos)]
+    assert (comp["almacen"], comp["cantidad"], comp["usuario"]) == ("REV-FBA", 4, "ana")
+    assert any("Amazon FBA" in a[1] for a in db.bitacora)
+    assert len(db.avisos) == 1 and "Amazon FBA" in db.avisos[0]
+
+
 def test_reporte_marca_revertible_y_revertido(client, db):
     client.post("/traspasos/1/revertir")
     filas = {f["id"]: f for f in client.get("/traspasos/reporte").json()}
@@ -236,6 +257,7 @@ def test_reporte_marca_revertible_y_revertido(client, db):
     assert filas[2]["revertible"] is True and filas[2]["usuario"] == "luis"
     assert filas[3]["revertible"] is False and filas[3]["revertido"] is False   # fuera de plazo
     assert filas[4]["revertible"] is False                                       # es una reversión
+    assert filas[5]["revertible"] is True and filas[5]["almacen"] == "FBA"
     assert all("ahora" not in f for f in filas.values())
 
 

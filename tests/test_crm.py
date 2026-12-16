@@ -956,6 +956,79 @@ def test_crear_evento_invalido_no_escribe(client, db, payload):
     assert db.eventos_insert == [] and db.commits == 0 and db.alertas == []
 
 
+def test_agenda_incluye_seguimientos_pendientes_de_prospectos(client, db):
+    fila = {
+        "seguimiento_id": 30, "prospecto_id": 7, "prospecto": "Prospecto Nuevo",
+        "empresa": "Empresa X", "telefono": 3312345678, "email": "p@x.com", "vendedor": "ana",
+        "etapa": "contactado", "tipo": "llamada", "resultado": None, "notas": "notas",
+        "proxima_accion": "Llamar el lunes", "proxima_fecha": date(2026, 10, 3),
+        "fecha": datetime(2026, 9, 25, 10, 0), "seguimiento_cerrado": 0,
+    }
+    db.respuestas += [("FROM crm_eventos e", []), ("FROM prospectos_seguimientos ps", [fila])]
+    r = client.get("/crm/agenda", params={
+        "desde": "2026-10-01", "hasta": "2026-10-08", "vendedor": "ana", "tipo": "llamada",
+    }, headers=ANA)
+    assert r.status_code == 200
+    j = r.json()
+    assert len(j["prospectos"]) == 1
+    assert j["prospectos"][0]["seguimiento_id"] == 30
+    assert j["prospectos"][0]["prospecto_id"] == 7
+    assert j["prospectos"][0]["prospecto"] == "Prospecto Nuevo"
+    assert j["prospectos"][0]["proxima_fecha"] == "2026-10-03"
+    q, p = db.consultas("SELECT ps.id AS seguimiento_id")[0]
+    assert "p.etapa <> 'convertido'" in q and "ps.seguimiento_cerrado = 0" in q
+    assert "p.eliminado = 0" in q and "ps.eliminado = 0" in q and "ps.proxima_fecha IS NOT NULL" in q
+    assert "ORDER BY ps2.fecha DESC, ps2.id DESC LIMIT 1" in q
+    assert "p.vendedor = %s" in q and "ps.tipo IN (%s)" in q
+    assert "ps.proxima_fecha >= %s" in q and "ps.proxima_fecha <= %s" in q
+    assert p == ("ana", "llamada", date(2026, 10, 1), date(2026, 10, 8))
+
+
+def test_agenda_sin_seguimientos_no_consulta_prospectos(client, db):
+    db.respuestas += [("FROM crm_eventos e", [])]
+    r = client.get("/crm/agenda", params={
+        "desde": "2026-10-01", "hasta": "2026-10-08", "incluir_seguimientos": False,
+    }, headers=ANA)
+    assert r.status_code == 200 and r.json()["prospectos"] == []
+    assert db.consultas("SELECT ps.id AS seguimiento_id") == []
+
+
+def test_seguimientos_incluye_prospectos_agrupados_y_respeta_filtros(client, db):
+    from datetime import timedelta
+    filas = [
+        {"seguimiento_id": 31, "prospecto_id": 7, "prospecto": "Vencido", "vendedor": "ana",
+         "tipo": "llamada", "proxima_fecha": HOY - timedelta(days=2)},
+        {"seguimiento_id": 32, "prospecto_id": 8, "prospecto": "Hoy", "vendedor": "luis",
+         "tipo": "correo", "proxima_fecha": HOY},
+        {"seguimiento_id": 33, "prospecto_id": 9, "prospecto": "Próximo", "vendedor": "ana",
+         "tipo": "whatsapp", "proxima_fecha": HOY + timedelta(days=5)},
+    ]
+    db.respuestas.append(("FROM prospectos_seguimientos ps", filas))
+    r = client.get("/crm/seguimientos", headers=ANA)
+    assert r.status_code == 200
+    j = r.json()
+    assert j["totales"] == {"vencidos": 0, "hoy": 0, "proximos": 0}  # solo clientes
+    assert j["prospectos"]["totales"] == {"vencidos": 1, "hoy": 1, "proximos": 1}
+    assert [x["seguimiento_id"] for x in j["prospectos"]["vencidos"]] == [31]
+    assert j["prospectos"]["vencidos"][0]["dias_atraso"] == 2
+    assert [x["seguimiento_id"] for x in j["prospectos"]["hoy"]] == [32]
+    assert [x["seguimiento_id"] for x in j["prospectos"]["proximos"]] == [33]
+    q_prosp, p_prosp = db.consultas("SELECT ps.id AS seguimiento_id")[0]
+    assert "ps.proxima_fecha <= %s" in q_prosp and "ps.proxima_fecha >= %s" not in q_prosp
+    assert p_prosp == (HOY + timedelta(days=7),)
+
+    # estado se aplica también a los prospectos
+    j2 = client.get("/crm/seguimientos", params={"estado": "hoy"}, headers=ANA).json()
+    assert j2["prospectos"]["totales"] == {"vencidos": 0, "hoy": 1, "proximos": 0}
+    assert j2["prospectos"]["vencidos"] == [] and j2["prospectos"]["proximos"] == []
+
+    # vendedor, tipo y q llegan a la consulta de prospectos
+    client.get("/crm/seguimientos", params={"vendedor": "ana", "tipo": "llamada", "q": "50%_"}, headers=ANA)
+    q_p, p_p = db.consultas("SELECT ps.id AS seguimiento_id")[-1]
+    assert "p.vendedor = %s" in q_p and "ps.tipo IN (%s)" in q_p and "ESCAPE" in q_p
+    assert p_p[:2] == ("ana", "llamada") and p_p[2] == HOY + timedelta(days=7)
+
+
 def test_agenda_es_de_lectura_abierta_y_vendedor_solo_filtra(client, db):
     db.respuestas += [
         ("FROM crm_eventos e", [{"id": 5, "titulo": "Tarea"}]),

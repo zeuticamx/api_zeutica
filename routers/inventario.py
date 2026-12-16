@@ -128,7 +128,7 @@ async def movimientos_inventario(
         cols_dev = _columnas(cursor, "devoluciones")
         cols_ventas = _columnas(cursor, "ventasRegistro")
         almacen_expr = "almacen" if "almacen" in cols_stock else "NULL"
-        tipo_stock = (f"CASE WHEN {almacen_expr} = 'BAJA' THEN 'baja' "
+        tipo_stock = (f"CASE WHEN {almacen_expr} IN ('BAJA', 'FBA') THEN 'baja' "
                       f"WHEN {almacen_expr} = 'CLEAN' THEN 'traspaso' ELSE 'traspaso' END"
                       if "almacen" in cols_stock else "'traspaso'")
         usuario_dev = "usuario" if "usuario" in cols_dev else "NULL"

@@ -33,7 +33,7 @@ def test_seguimientos_q_va_como_parametro_con_escape_y_nunca_en_el_sql(client, d
     q, p = db.consultas("SELECT i.id, i.cliente_id")[-1]
     assert ESCAPE_SQL in q and "o'brien" not in q and "DROP" not in q
     patron = "%" + crm_busqueda.escapar_like(malo) + "%"
-    assert p.count(patron) == 6  # nombre, empresa, próxima acción, notas, teléfono, email
+    assert p.count(patron) == 7  # nombre, empresa, próxima acción, notas, teléfono, email, cotización
 
 
 def _fila(id_, dias, tipo="llamada"):
@@ -86,7 +86,7 @@ def test_bitacora_q_y_resultado(client, db):
     assert ("%50" + BS + "%" + BS + "_%") in p and p[2:4] == ("contesto", "interesado")
     q2, p2 = db.consultas("SELECT i.id, i.cliente_id")[0]
     assert p2[:-2] == p  # el mismo filtro en el listado
-    assert p.count("%50" + BS + "%" + BS + "_%") == 4
+    assert p.count("%50" + BS + "%" + BS + "_%") == 5
 
 
 def test_bitacora_resultado_invalido_y_rango(client, db):

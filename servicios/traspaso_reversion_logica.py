@@ -1,10 +1,11 @@
-"""Lógica pura (sin SQL) de la reversión de traspasos (Traspaso FULL / Clean).
+"""Lógica pura (sin SQL) de la reversión de traspasos (Traspaso FULL / FBA / Clean).
 
 Cada movimiento vive como una fila de `stock_actual` (un SKU):
 - `BAJA`  (destino «Mercado Libre FULL»): cantidad negativa; restó de `stock_bodega`.
+- `FBA`   (destino «Amazon FBA», baja):    cantidad negativa; restó de `stock_bodega`.
 - `CLEAN` (destino «Cleanest Choice»):    cantidad positiva; restó de `stock_bodega` y sumó a `stock_clean`.
-Revertir devuelve las piezas a bodega y deja una fila compensatoria (`REV-BAJA` / `REV-CLEAN`,
-signo inverso) para que la auditoría de inventario siga cuadrando. Esas filas no se revierten.
+Revertir devuelve las piezas a bodega y deja una fila compensatoria (`REV-BAJA` / `REV-FBA` /
+`REV-CLEAN`, signo inverso) para que la auditoría de inventario siga cuadrando. Esas filas no se revierten.
 """
 import os
 from datetime import datetime, timedelta
@@ -40,10 +41,10 @@ def plan_reversion(almacen: str | None, cantidad: int | None) -> dict | None:
     """
     nombre = str(almacen or "").strip().upper()
     n = int(cantidad or 0)
-    if nombre == "BAJA" and n < 0:
+    if nombre in ("BAJA", "FBA") and n < 0:
         piezas = -n
-        return {"tipo": "BAJA", "piezas": piezas, "sumar_bodega": piezas, "restar_clean": 0,
-                "almacen_rev": "REV-BAJA", "cantidad_rev": piezas}
+        return {"tipo": nombre, "piezas": piezas, "sumar_bodega": piezas, "restar_clean": 0,
+                "almacen_rev": f"REV-{nombre}", "cantidad_rev": piezas}
     if nombre == "CLEAN" and n > 0:
         return {"tipo": "CLEAN", "piezas": n, "sumar_bodega": n, "restar_clean": n,
                 "almacen_rev": "REV-CLEAN", "cantidad_rev": -n}

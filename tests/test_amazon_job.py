@@ -41,6 +41,28 @@ def test_resolver_sku_multiplicador():
     assert job.resolver_sku("ZZZ_3", {"ABC": 5}) == ("ZZZ_3", 1)
 
 
+def test_fba_respeta_catalogo_y_multiplicadores():
+    costos = {"ABC": 10, "ABCFBA": 0}
+    assert job.resolver_sku("ABCFBA", costos) == ("ABCFBA", 1)
+    assert job.resolver_sku("ABCfBa", {"ABC": 10}) == ("ABC", 1)
+    for codigo in ("ABCFBA_3", "ABC_3fBa"):
+        linea = {"id_venta": "1", "codigo": codigo, "estado": "ok", "cantidad": 2}
+        fila, = job.agrupar_lineas([linea], {"ABC": 10}, set(), {}, set())
+        assert fila["sku"] == "ABC" and fila["codigo"] == codigo
+        assert fila["cantidad_final"] == 6 and fila["es_multiplo"]
+        assert fila["costo"] == 10 and fila["es_nueva"] and fila["valida"]
+
+
+def test_fba_reintento_y_cancelacion_usan_sku_interno():
+    linea = {"id_venta": "1", "codigo": "ABCFBA", "estado": "ok", "cantidad": 2}
+    registro = {"1|ABC": {"descontado": True, "cantidad": 2}}
+    contexto = ({"ABC": 10}, set(registro), registro, {"1"})
+    venta, = job.agrupar_lineas([linea], *contexto)
+    assert not venta["es_nueva"]
+    cancelada, = job.agrupar_lineas([{**linea, "estado": "cancelada"}], *contexto)
+    assert cancelada["a_regresar"] and cancelada["cantidad_regresar"] == 2
+
+
 def test_agrupar_no_duplica_y_regresa_solo_descontado():
     costos = {"ABC": 10}
     existentes = {"111|ABC"}

@@ -21,6 +21,8 @@ import httpx
 import mysql.connector
 from dotenv import load_dotenv
 
+from servicios.sku_logica import SUFIJO_AMAZON, codigo_venta
+
 load_dotenv()
 
 CDMX = ZoneInfo("America/Mexico_City")
@@ -126,6 +128,10 @@ def _es_por_surtir(linea: dict) -> bool:
 
 
 def resolver_sku(raw: str, costos: dict) -> tuple:
+    return _resolver_paquete(codigo_venta(raw, SUFIJO_AMAZON, costos), costos)
+
+
+def _resolver_paquete(raw: str, costos: dict) -> tuple:
     """SKU tal cual si existe en productos; si no, base antes del `_` con multiplicador."""
     raw = (raw or "").strip()
     if raw in costos or "_" not in raw:
@@ -148,7 +154,9 @@ def agrupar_lineas(lineas: list, costos: dict, existentes: set, registro: dict,
             continue
         raw = l.get("codigo") or ""
         estado_base = "por_surtir" if _es_por_surtir(l) else l.get("estado")
-        sku, mult = resolver_sku(raw, costos)
+        limpio = codigo_venta(raw, SUFIJO_AMAZON, costos)
+        sku, mult = _resolver_paquete(limpio, costos)
+        es_multiplo = bool(re.search(r"_[0-9]+$", limpio))
         tiene_costo = sku in costos
         clave = f"{l['id_venta']}|{sku}"
         viejo = sku != raw and f"{l['id_venta']}|{raw}" in existentes and clave not in existentes
@@ -159,7 +167,7 @@ def agrupar_lineas(lineas: list, costos: dict, existentes: set, registro: dict,
             p["precio"] = round(p["precio"] + l.get("precio", 0), 2)
             if raw not in p["codigo"].split(", "):
                 p["codigo"] += ", " + raw
-            p["es_multiplo"] = p["es_multiplo"] or bool(re.search(r"_[0-9]+$", raw))
+            p["es_multiplo"] = p["es_multiplo"] or es_multiplo
             continue
         reg = registro.get(clave, {})
         descontado = reg.get("descontado", False)
@@ -172,7 +180,7 @@ def agrupar_lineas(lineas: list, costos: dict, existentes: set, registro: dict,
             "asin": l.get("asin", ""), "otros": l.get("otros", ""),
             "es_full": l.get("es_full", 1), "costo": costos.get(sku, 0),
             "sin_costo": (not tiene_costo) or costos.get(sku, 0) <= 0,
-            "es_multiplo": bool(re.search(r"_[0-9]+$", raw)),
+            "es_multiplo": es_multiplo,
             "estado": estado, "estado_amazon": l.get("estado_amazon", ""),
             "valida": estado in ("ok", "por_surtir"),
             "es_nueva": clave not in existentes,

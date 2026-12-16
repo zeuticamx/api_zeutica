@@ -95,11 +95,11 @@ def _insert_stock_actual(cursor, sku: str, cantidad: int, usuario: str, almacen:
             (sku, cantidad, usuario)
         )
 
-@router.post("/traspaso")
-async def traspaso_multiple(lote: LoteTraspaso):
-    """
-    Baja de stock_bodega (almacén FULL eliminado). Resta sin destino a propósito;
-    cada movimiento queda en stock_actual con almacen='BAJA' para auditoría.
+async def _baja_bodega(lote: LoteTraspaso, almacen: str, titulo_bitacora: str, titulo_aviso: str):
+    """Resta stock_bodega (sin destino) y deja el movimiento en stock_actual con `almacen`.
+
+    La usan Mercado Libre FULL (`almacen='BAJA'`) y Amazon FBA (`almacen='FBA'`): ambos son una
+    baja de producto y no tocan stock_fba ni stock_clean.
     """
     _validar_lote(lote)
     # Orden fijo para evitar deadlocks entre lotes que comparten SKUs.
@@ -143,22 +143,22 @@ async def traspaso_multiple(lote: LoteTraspaso):
                 )
 
             # C. Historial con anterior/nuevo para conciliar diferencias.
-            _insert_stock_actual(cursor, item.sku, -item.stock_bodega, lote.usuario, "BAJA")
+            _insert_stock_actual(cursor, item.sku, -item.stock_bodega, lote.usuario, almacen)
 
         # D. Si TODO salió bien, guardamos cambios en MySQL
         connection.commit()
 
         detalle = ", ".join(f"{s.sku} x{s.stock_bodega}" for s in lote.movimientos)
         try:
-            mov_reg.registrar_movimiento(lote.usuario, f"Realizó baja de bodega: {detalle} (almacen BAJA)", "Traspasos")
+            mov_reg.registrar_movimiento(lote.usuario, f"{titulo_bitacora}: {detalle} (almacen {almacen})", "Traspasos")
         except mysql.connector.Error as err:
             print(f"Baja registrada, pero falló la bitácora: {err}")
 
         # Enviamos notificación a Telegram
         message = (
-            f"🔄 <b>Baja de Stock (ex-FULL)</b>\n\n"
+            f"🔄 <b>{titulo_aviso}</b>\n\n"
             f"• <b>Usuario:</b> {html.escape(lote.usuario)}\n"
-            f"• <b>Almacén:</b> BAJA\n"
+            f"• <b>Almacén:</b> {almacen}\n"
             f"• <b>Movimientos:</b> \n{chr(10).join(f'• SKU: {s.sku}, Cantidad: {s.stock_bodega}' for s in lote.movimientos)}\n"
         )
         asyncio.create_task(send_telegram_alert(message))
@@ -188,6 +188,25 @@ async def traspaso_multiple(lote: LoteTraspaso):
     finally:
         cursor.close()
         connection.close()
+
+
+@router.post("/traspaso")
+async def traspaso_multiple(lote: LoteTraspaso):
+    """
+    Baja de stock_bodega (almacén FULL eliminado). Resta sin destino a propósito;
+    cada movimiento queda en stock_actual con almacen='BAJA' para auditoría.
+    """
+    return await _baja_bodega(lote, "BAJA", "Realizó baja de bodega", "Baja de Stock (ex-FULL)")
+
+
+@router.post("/traspaso/fba")
+async def traspaso_multiple_fba(lote: LoteTraspaso):
+    """
+    Baja a Amazon FBA (misma operación que Mercado Libre FULL): resta stock_bodega sin
+    tocar stock_fba; cada movimiento queda en stock_actual con almacen='FBA' y es revertible.
+    """
+    return await _baja_bodega(lote, "FBA", "Realizó baja de bodega (Amazon FBA)",
+                              "Baja de Stock (Amazon FBA)")
 
 @router.get("/traspasos/reporte") # Endpoint para consultar traspasos realizados.
 async def consulta_traspasos():
@@ -347,7 +366,7 @@ async def revertir_traspaso(traspaso_id: int, datos: RevertirModel | None = None
         plan = rev.plan_reversion(mov["almacen"], mov["cantidad"])
         if plan is None:
             raise HTTPException(status_code=409, detail=(
-                "Este movimiento no se puede revertir (solo bajas a FULL y traspasos a Clean; "
+                "Este movimiento no se puede revertir (solo bajas a FULL/FBA y traspasos a Clean; "
                 "las reversiones no se revierten)"))
         dias = rev.dias_reversion()
         if not rev.dentro_de_plazo(mov["fecha_registro"], mov["ahora"], dias):
@@ -393,7 +412,7 @@ async def revertir_traspaso(traspaso_id: int, datos: RevertirModel | None = None
         _insert_stock_actual(cursor, mov["sku"], plan["cantidad_rev"], usuario, plan["almacen_rev"])
         conn.commit()
 
-        destino = "Clean" if plan["tipo"] == "CLEAN" else "FULL (baja)"
+        destino = {"CLEAN": "Clean", "FBA": "Amazon FBA (baja)"}.get(plan["tipo"], "FULL (baja)")
         try:
             mov_reg.registrar_movimiento(
                 usuario,

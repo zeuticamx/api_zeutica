@@ -40,8 +40,10 @@ def agrupar_seguimientos(filas, hoy: date):
         else:
             proximos.append(item)
     # Lo más atrasado primero; lo próximo, lo más cercano primero.
-    vencidos.sort(key=lambda x: (-x["dias_atraso"], x.get("id") or 0))
-    proximos.sort(key=lambda x: (_a_fecha(x["proxima_fecha"]), x.get("id") or 0))
+    # Los prospectos usan `seguimiento_id` en lugar de `id`.
+    clave = lambda x: x.get("id") or x.get("seguimiento_id") or 0
+    vencidos.sort(key=lambda x: (-x["dias_atraso"], clave(x)))
+    proximos.sort(key=lambda x: (_a_fecha(x["proxima_fecha"]), clave(x)))
     return {
         "vencidos": vencidos,
         "hoy": de_hoy,

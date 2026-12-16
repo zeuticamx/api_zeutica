@@ -30,6 +30,28 @@ def test_limpiar_agrupa_multiplicador_y_full():
     assert out["3"]["cantidad_final"] == 5
 
 
+def test_ml_resuelve_paquetes_full_y_reintentos():
+    codigos = ["ABCmL", "ABCML_3", "ABCmlFULL", "ABC_3Ml", "ABCFULLML", "500_ESCFANBLAML"]
+    paginas = [{"results": [orden(i, codigo, qty=2) for i, codigo in enumerate(codigos)]}]
+    costos = {"ABC": 10, "500": 20}
+    base = job.limpiar_ordenes(paginas, costos)
+    assert [l["codigo"] for l in base] == codigos
+    assert [l["sku_mod"] for l in base] == ["ABC"] * 5 + ["500"]
+    assert [l["cantidad_final"] for l in base] == [2, 6, 2, 6, 2, 10]
+    assert [l["es_multiplo"] for l in base] == [False, True, False, True, False, False]
+    lineas = job.enriquecer_lineas(base, costos, {}, {"0|ABC": True})
+    assert [l["a_descontar"] for l in lineas] == [False, True, False, True, False, True]
+    assert all(not l["sin_costo"] for l in lineas)
+
+
+def test_ml_prioriza_codigo_exacto_y_agrupa_formatos():
+    paginas = [{"results": [orden(1, "ABCML"), orden(2, "XYZML"), orden(2, "XYZ"),
+                            orden(3, "ABC_3ML")]}]
+    filas = job.limpiar_ordenes(paginas, {"ABCML": 0, "ABC": 10, "XYZ": 5, "ABC_3ML": 7})
+    assert [(l["sku_mod"], l["cantidad_final"]) for l in filas] == [
+        ("ABCML", 1), ("XYZ", 2), ("ABC_3ML", 1)]
+
+
 def test_enriquecer_no_descuenta_fulfillment_aunque_sku_no_diga_full():
     lineas = [{"id_venta": "1", "sku_mod": "ABC", "shipping_id": "S1", "es_full": 0,
                "producto": "P", "cantidad": 1, "cantidad_final": 1, "codigo": "ABC"}]

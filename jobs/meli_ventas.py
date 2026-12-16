@@ -20,6 +20,8 @@ import httpx
 import mysql.connector
 from dotenv import load_dotenv
 
+from servicios.sku_logica import SUFIJO_MELI, codigo_venta
+
 load_dotenv()
 
 CDMX = ZoneInfo("America/Mexico_City")
@@ -44,8 +46,9 @@ def _alert_chat() -> str:
 
 # ---------- Lógica pura (testeable) ----------
 
-def limpiar_ordenes(paginas: list) -> list:
+def limpiar_ordenes(paginas: list, costos: dict | None = None) -> list:
     """Aplana páginas de orders/search a una fila por orden+sku_mod (suma duplicados)."""
+    costos = costos or {}
     por_clave: dict = {}
     for pagina in paginas:
         for orden in (pagina.get("results") or []):
@@ -62,11 +65,15 @@ def limpiar_ordenes(paginas: list) -> list:
             for oi in (orden.get("order_items") or []):
                 item = oi.get("item") or {}
                 codigo = str(item.get("seller_sku") or "").strip()
-                es_full = codigo.endswith("FULL")
-                sin_full = codigo.split("FULL")[0]
+                limpio = codigo_venta(codigo, SUFIJO_MELI, costos)
+                es_full = limpio.endswith("FULL")
+                sin_full = limpio.split("FULL")[0]
                 sku_mod = sin_full.split("_")[0].strip()
                 mult = 1
-                if sin_full == "500_ESCFANBLA":
+                literal = codigo in costos and codigo_venta(codigo, SUFIJO_MELI, {}) != codigo
+                if literal:
+                    sku_mod = codigo
+                elif sin_full == "500_ESCFANBLA":
                     mult = 5
                 elif "_" in sin_full:
                     try:
@@ -99,7 +106,7 @@ def limpiar_ordenes(paginas: list) -> list:
                     "fecha": fecha, "hora": hora,
                     "nombre_comprador": ((orden.get("buyer") or {}).get("nickname")) or "",
                     "otros": pago.get("payment_type") or "", "es_full": 1 if es_full else 0,
-                    "es_multiplo": (not es_full) and bool(re.search(r"_[0-9]+$", codigo)),
+                    "es_multiplo": not literal and not es_full and bool(re.search(r"_[0-9]+$", limpio)),
                 }
     return list(por_clave.values())
 
@@ -618,11 +625,11 @@ async def run_job(dry_run: bool | None = None, motivo: str = "manual", telegram:
                 print(f"Job MeLi: falló persistir notificaciones: {err}")
             resumen.update({"estado": "sin_ventas", "ordenes": 0})
         else:
-            base = limpiar_ordenes(paginas)
+            costos, registro = await asyncio.to_thread(cargar_contexto)
+            base = limpiar_ordenes(paginas, costos)
             async with httpx.AsyncClient(timeout=30.0) as client:
                 token2 = await _meli_token(client)
                 envios = await detalle_envios(client, token2, [l["shipping_id"] for l in base if l.get("shipping_id")])
-                costos, registro = await asyncio.to_thread(cargar_contexto)
                 lineas = enriquecer_lineas(base, costos, envios, registro)
                 cambios_oficina: list = []
                 stats = await asyncio.to_thread(aplicar_ventas, lineas, dry, cambios_oficina)

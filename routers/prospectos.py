@@ -8,7 +8,7 @@
 import asyncio
 import html
 import os
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from typing import Literal, Optional, Union
 
 import mysql.connector
@@ -23,6 +23,17 @@ from servicios.errores_db import detalle_error_db
 
 router = APIRouter(tags=["/prospectos"], responses={404: {"Mensaje": "No encontrado"}})
 load_dotenv()
+
+# Fecha de hoy en México (mismo criterio que routers/crm.py para las fechas compromiso).
+try:
+    from zoneinfo import ZoneInfo
+    _TZ_MX = ZoneInfo("America/Mexico_City")
+except Exception:
+    _TZ_MX = timezone(timedelta(hours=-6))
+
+
+def hoy_mx() -> date:
+    return datetime.now(_TZ_MX).date()
 
 _SCHEMA_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "sql", "prospectos_schema.sql")
 
@@ -174,6 +185,30 @@ class SeguimientoNuevo(BaseModel):
     proxima_fecha: Optional[date] = None
 
 
+class SeguimientoEditar(BaseModel):
+    # Solo lo que el panel puede cambiar (reprogramar, editar la próxima acción o cerrar).
+    resultado: Optional[ResultadoSeg] = None
+    notas: Optional[str] = Field(None, max_length=2000)
+    proxima_accion: Optional[str] = Field(None, max_length=255)
+    proxima_fecha: Optional[date] = None
+    seguimiento_cerrado: Optional[bool] = None
+
+    @field_validator("notas", "proxima_accion")
+    @classmethod
+    def _texto_opcional(cls, v):
+        if v is None:
+            return None
+        v = str(v).strip()
+        return v or None
+
+    @field_validator("proxima_fecha")
+    @classmethod
+    def _no_pasada(cls, v):
+        if v is not None and v < hoy_mx():
+            raise ValueError("La fecha compromiso no puede estar en el pasado")
+        return v
+
+
 CAMPOS_EDITABLES = (
     "nombre", "email", "empresa", "contacto", "telefono", "direccion", "rfc",
     "calle", "numero", "interior", "colonia", "municipio", "estado",
@@ -237,7 +272,8 @@ async def ficha_prospecto(prospecto_id: int, usuario: str = Depends(usuario_aute
     try:
         fila = _autorizado(cursor, prospecto_id, usuario, lectura=True)
         cursor.execute(
-            """SELECT id, vendedor, tipo, fecha, resultado, notas, proxima_accion, proxima_fecha
+            """SELECT id, vendedor, tipo, fecha, resultado, notas, proxima_accion, proxima_fecha,
+                      seguimiento_cerrado
                FROM prospectos_seguimientos WHERE prospecto_id = %s AND eliminado = 0
                ORDER BY fecha DESC, id DESC LIMIT 50""",
             (prospecto_id,),
@@ -405,6 +441,45 @@ async def registrar_seguimiento(prospecto_id: int, datos: SeguimientoNuevo, usua
         return {"id": nuevo_id, "prospecto_id": prospecto_id}
     except mysql.connector.Error as err:
         _error_db(conn, err, "seguimiento")
+    finally:
+        cursor.close()
+        conn.close()
+
+
+@router.patch("/prospectos/{prospecto_id}/seguimientos/{seguimiento_id}")
+async def editar_seguimiento(prospecto_id: int, seguimiento_id: int, datos: SeguimientoEditar, usuario: str = Depends(usuario_autenticado)):
+    """Reprograma, edita la próxima acción/notas o cierra un seguimiento de prospecto.
+    Solo el dueño del prospecto o gerencia. No se toca uno de un prospecto ya convertido (vive en el CRM)."""
+    campos = {k: getattr(datos, k) for k in datos.model_fields_set}
+    if not campos:
+        raise HTTPException(status_code=422, detail="No se envió ningún campo para actualizar")
+
+    conn = get_db_connection()
+    cursor = conn.cursor(dictionary=True)
+    try:
+        fila = _autorizado(cursor, prospecto_id, usuario)
+        if fila["etapa"] == "convertido":
+            raise HTTPException(status_code=409, detail="Este prospecto ya es cliente; su historial vive en el CRM")
+        cursor.execute(
+            "SELECT id, vendedor, tipo FROM prospectos_seguimientos WHERE id = %s AND prospecto_id = %s AND eliminado = 0",
+            (seguimiento_id, prospecto_id),
+        )
+        seg = cursor.fetchone()
+        if not seg:
+            raise HTTPException(status_code=404, detail="Seguimiento no encontrado")
+        columnas = [c for c in ("resultado", "notas", "proxima_accion", "proxima_fecha", "seguimiento_cerrado") if c in campos]
+        valores = [int(campos[c]) if c == "seguimiento_cerrado" else campos[c] for c in columnas]
+        cursor.execute(
+            f"UPDATE prospectos_seguimientos SET {', '.join(f'{c} = %s' for c in columnas)} "
+            "WHERE id = %s AND prospecto_id = %s AND eliminado = 0",
+            tuple(valores + [seguimiento_id, prospecto_id]),
+        )
+        conn.commit()
+        mov_reg.registrar_movimiento(
+            usuario, f"Editó un seguimiento ({seg['tipo']}) del prospecto {fila['nombre']} ({', '.join(columnas)})", "Prospectos")
+        return {"id": seguimiento_id, "prospecto_id": prospecto_id, "actualizados": columnas}
+    except mysql.connector.Error as err:
+        _error_db(conn, err, "editar seguimiento")
     finally:
         cursor.close()
         conn.close()
