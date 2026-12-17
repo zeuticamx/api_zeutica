@@ -3,11 +3,12 @@
 from datetime import date, timedelta
 
 TIPOS = ("llamada", "correo", "whatsapp", "reunion")
-ETAPAS = ("contacto_inicial", "en_seguimiento", "cotizado", "ganado", "perdido")
+ETAPAS = ("contacto_inicial", "en_seguimiento", "cotizado", "seg_cotizacion", "ganado", "perdido")
 ETIQUETAS_ETAPA = {
     "contacto_inicial": "Contacto inicial",
     "en_seguimiento": "En seguimiento",
     "cotizado": "Cotizado",
+    "seg_cotizacion": "Seguimiento a cotización",
     "ganado": "Cerrado / Ganado",
     "perdido": "Perdido",
 }

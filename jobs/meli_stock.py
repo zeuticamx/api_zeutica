@@ -186,6 +186,28 @@ def normalizar_id_meli(valor) -> str:
     return id_meli
 
 
+MAX_LINEAS_LOTE = 2000
+
+
+def parsear_linea_publicacion(linea: str) -> tuple:
+    """(id_meli, sku) desde una línea 'MLM... SKU' (o 'SKU MLM...').
+
+    Acepta espacios, tabuladores, comas, punto y coma o '->' como separador.
+    ValueError con el motivo si la línea no trae exactamente un código MLM y un SKU.
+    """
+    texto = re.sub(r"-+>", " ", str(linea or "").strip())
+    partes = [p for p in re.split(r"[\s,;]+", texto) if p]
+    if len(partes) != 2:
+        raise ValueError("Cada línea debe tener el código de MeLi y el SKU (ej. MLM1234567890 ABC-1)")
+    if ID_MELI_RE.match(partes[0].strip().upper()):
+        id_meli, sku = partes[0], partes[1]
+    elif ID_MELI_RE.match(partes[1].strip().upper()):
+        id_meli, sku = partes[1], partes[0]
+    else:
+        raise ValueError("No se encontró un código de MeLi válido (MLM seguido de números)")
+    return normalizar_id_meli(id_meli), sku.strip()
+
+
 def validar_multiplicador(valor) -> int:
     """Entero de 1 a 1000. 0 se rechaza: dejaría la publicación sin paquetes (stock 0) sin avisar."""
     if isinstance(valor, bool) or (isinstance(valor, float) and not valor.is_integer()):

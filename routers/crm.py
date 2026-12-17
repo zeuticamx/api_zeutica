@@ -50,7 +50,7 @@ DIAS_PROXIMOS = 7  # "Mis seguimientos" muestra también lo de la próxima seman
 Tipo = Literal["llamada", "correo", "whatsapp", "reunion"]
 # Solo para filtrar: `nota` la escriben otros flujos (spec 002); no se puede crear desde aquí.
 TipoLectura = Literal["llamada", "correo", "whatsapp", "reunion", "nota"]
-Etapa = Literal["contacto_inicial", "en_seguimiento", "cotizado", "ganado", "perdido"]
+Etapa = Literal["contacto_inicial", "en_seguimiento", "cotizado", "seg_cotizacion", "ganado", "perdido"]
 Resultado = Literal["contesto", "no_contesto", "interesado", "no_interesado", "pidio_cotizacion"]
 EstadoSeguimiento = Literal["vencidos", "hoy", "proximos"]
 TipoEvento = Literal["cita", "tarea", "llamada", "reunion", "whatsapp", "correo"]
@@ -403,7 +403,8 @@ def _cambiar_etapa(cursor, cliente_id: int, anterior: str, nueva: str, motivo: O
 _ICONOS_TIPO = {"llamada": "📞", "correo": "✉️", "whatsapp": "💬", "reunion": "🤝"}
 _ETAPAS_TXT = {
     "contacto_inicial": "Contacto inicial", "en_seguimiento": "En seguimiento",
-    "cotizado": "Cotizado", "ganado": "Ganado ✅", "perdido": "Perdido ❌",
+    "cotizado": "Cotizado", "seg_cotizacion": "Seguimiento a cotización",
+    "ganado": "Ganado ✅", "perdido": "Perdido ❌",
 }
 _RESULTADOS_TXT = {
     "contesto": "Contestó", "no_contesto": "No contestó", "interesado": "Interesado",
@@ -545,8 +546,13 @@ async def crm_clientes(
 
 
 @router.get("/crm/clientes/{cliente_id}")
-async def crm_cliente_ficha(cliente_id: int, usuario: str = Depends(usuario_autenticado)):
-    """Ficha: datos, dueno, etapa, últimas 20 interacciones e historial de etapas."""
+async def crm_cliente_ficha(
+    cliente_id: int,
+    cotizacion_codigo: Optional[str] = Query(None),
+    usuario: str = Depends(usuario_autenticado),
+):
+    """Ficha: datos, dueno, etapa, últimas 20 interacciones e historial de etapas.
+    Con `cotizacion_codigo` las interacciones se limitan a las de esa cotización."""
     conn = get_db_connection()
     cursor = conn.cursor(dictionary=True)
     try:
@@ -556,12 +562,21 @@ async def crm_cliente_ficha(cliente_id: int, usuario: str = Depends(usuario_aute
         if not fila:
             raise HTTPException(status_code=404, detail="Cliente no encontrado")
         puede_editar = bool(puede_operar_cliente(usuario, vendedor_efectivo(fila)))
-        cursor.execute(
-            """SELECT id, vendedor, tipo, fecha, resultado, notas, proxima_accion, proxima_fecha, seguimiento_cerrado, cotizacion_codigo
-               FROM crm_interacciones WHERE cliente_id = %s AND eliminado = 0
-               ORDER BY fecha DESC, id DESC LIMIT 20""",
-            (cliente_id,),
-        )
+        folio = ordenes_venta_logica.normalizar_folio_cotizacion(cotizacion_codigo)
+        if folio:
+            cursor.execute(
+                """SELECT id, vendedor, tipo, fecha, resultado, notas, proxima_accion, proxima_fecha, seguimiento_cerrado, cotizacion_codigo
+                   FROM crm_interacciones WHERE cliente_id = %s AND eliminado = 0 AND cotizacion_codigo = %s
+                   ORDER BY fecha DESC, id DESC LIMIT 20""",
+                (cliente_id, folio),
+            )
+        else:
+            cursor.execute(
+                """SELECT id, vendedor, tipo, fecha, resultado, notas, proxima_accion, proxima_fecha, seguimiento_cerrado, cotizacion_codigo
+                   FROM crm_interacciones WHERE cliente_id = %s AND eliminado = 0
+                   ORDER BY fecha DESC, id DESC LIMIT 20""",
+                (cliente_id,),
+            )
         interacciones = cursor.fetchall()
         cursor.execute(
             """SELECT etapa_anterior, etapa_nueva, usuario, fecha FROM crm_etapas_historial

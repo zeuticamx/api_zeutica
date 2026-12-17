@@ -20,6 +20,16 @@ def test_normalizar_id_meli():
             job.normalizar_id_meli(malo)
 
 
+def test_parsear_linea_publicacion():
+    assert job.parsear_linea_publicacion("MLM1234567890 ABC-1") == ("MLM1234567890", "ABC-1")
+    assert job.parsear_linea_publicacion(" abc-1, mlm1234567890 ") == ("MLM1234567890", "abc-1")
+    assert job.parsear_linea_publicacion("MLM1234567890\tABC") == ("MLM1234567890", "ABC")
+    assert job.parsear_linea_publicacion("MLM1234567890 -> ABC") == ("MLM1234567890", "ABC")
+    for mala in ["", "MLM1234567890", "ABC DEF", "MLM1234567890 ABC DEF", "MLM12 ABC"]:
+        with pytest.raises(ValueError):
+            job.parsear_linea_publicacion(mala)
+
+
 @pytest.mark.parametrize("valor,esperado", [(2, 2), ("5", 5), (" 10 ", 10), (1000, 1000), (3.0, 3)])
 def test_multiplicador_valido(valor, esperado):
     assert job.validar_multiplicador(valor) == esperado
@@ -161,6 +171,7 @@ class FakeCursor:
         s = " ".join(sql.split())
         d.ejecutadas.append((s, params))
         self.rowcount = 0
+        self._res = []
         if s.startswith("SELECT habilitado, dry_run, hora, version"):
             self._res = [dict(d.cfg)]
         elif s.startswith("SELECT hora, pct_stock"):
@@ -179,6 +190,36 @@ class FakeCursor:
                           "sku": d.skus.get(i)} for i, m in sorted(d.mults.items())]
         elif s.startswith("SELECT sku FROM publicaciones_meli"):
             self._res = [{"sku": d.skus[params[0]]}] if params[0] in d.skus else []
+        elif s.startswith("SELECT p.id_meli, p.sku, pr.nombre"):
+            for idm, sku in sorted(d.skus.items()):
+                prod = d.productos.get(sku) or {}
+                self._res.append({
+                    "id_meli": idm, "sku": sku, "nombre": prod.get("nombre"),
+                    "stock_bodega": prod.get("stock_bodega"),
+                    "eliminado": prod.get("eliminado", 0),
+                    "ignorado": 1 if idm in d.ignorados else 0,
+                    "multiplicador": d.mults.get(idm),
+                })
+        elif s.startswith("SELECT sku, nombre, eliminado FROM productos"):
+            buscado = str(params[0] or "").strip().upper()
+            for k, v in d.productos.items():
+                if k.strip().upper() == buscado:
+                    self._res = [{"sku": k, "nombre": v.get("nombre"), "eliminado": v.get("eliminado", 0)}]
+                    break
+        elif s.startswith("SELECT 1 FROM meli_stock_ignorados"):
+            self._res = [{"1": 1}] if params[0] in d.ignorados else []
+        elif s.startswith("INSERT INTO publicaciones_meli"):
+            sku, idm = params
+            d.skus[idm] = sku
+            self.rowcount = 1
+        elif s.startswith("UPDATE publicaciones_meli SET sku"):
+            sku, idm = params
+            if idm in d.skus:
+                d.skus[idm] = sku
+                self.rowcount = 1
+        elif s.startswith("DELETE FROM publicaciones_meli"):
+            self.rowcount = 1 if params[0] in d.skus else 0
+            d.skus.pop(params[0], None)
         elif s.startswith("INSERT IGNORE INTO meli_stock_ignorados"):
             if params[0] not in d.ignorados:
                 d.ignorados[params[0]] = params[1]
@@ -218,7 +259,12 @@ class FakeDB:
         self.auditoria = []
         self.ignorados = {"MLM1111111": "nota"}
         self.mults = {"MLM2222222": 5}
-        self.skus = {"MLM2222222": "ABC"}
+        self.skus = {"MLM2222222": "ABC"}  # publicaciones_meli: id_meli -> sku
+        self.productos = {
+            "ABC": {"nombre": "Producto ABC", "stock_bodega": 40, "eliminado": 0},
+            "XYZ": {"nombre": "Producto XYZ", "stock_bodega": 7, "eliminado": 0},
+            "VIEJO": {"nombre": "Producto viejo", "stock_bodega": 0, "eliminado": 1},
+        }
 
     def cursor(self, dictionary=False):
         return FakeCursor(self)
@@ -413,3 +459,92 @@ def test_cambiar_la_hora_reprograma_el_scheduler(db, monkeypatch):
     _cliente(scheduler=FakeSched()).put(
         "/meli-stock/config", json={"habilitado": True, "dry_run": False, "hora": "22:15", "version": 1})
     assert llamadas == ["meli_stock"]
+
+
+# ---------- Mapeo publicación MeLi → SKU (tabla publicaciones_meli) ----------
+
+def test_get_config_lista_publicaciones_con_producto_y_estado(db):
+    db.skus["MLM1111111"] = "XYZ"
+    body = _cliente().get("/meli-stock/config").json()
+    por_id = {p["id_meli"]: p for p in body["publicaciones"]}
+    assert por_id["MLM2222222"] == {
+        "id_meli": "MLM2222222", "sku": "ABC", "nombre": "Producto ABC",
+        "stock_bodega": 40, "eliminado": False, "ignorado": False, "multiplicador": 5,
+    }
+    assert por_id["MLM1111111"]["ignorado"] is True and por_id["MLM1111111"]["multiplicador"] is None
+
+
+def test_agregar_publicacion_normaliza_y_usa_sku_canonico(db):
+    r = _cliente("ana").post("/meli-stock/publicaciones", json={"id_meli": " mlm9999999 ", "sku": " abc "})
+    assert r.status_code == 201
+    assert db.skus["MLM9999999"] == "ABC"
+    assert r.json()["sku"] == "ABC" and r.json()["nombre"] == "Producto ABC"
+    assert db.bitacora[-1][0] == "ana" and "MLM9999999" in db.bitacora[-1][1]
+
+
+def test_agregar_publicacion_invalida_da_422(db):
+    c = _cliente()
+    assert c.post("/meli-stock/publicaciones", json={"id_meli": "hola", "sku": "ABC"}).status_code == 422
+    assert c.post("/meli-stock/publicaciones", json={"id_meli": "MLM5555555", "sku": "NOEXISTE"}).status_code == 422
+    assert c.post("/meli-stock/publicaciones", json={"id_meli": "MLM5555555", "sku": " "}).status_code == 422
+    assert "MLM5555555" not in db.skus
+
+
+def test_agregar_publicacion_duplicada_da_409(db):
+    r = _cliente().post("/meli-stock/publicaciones", json={"id_meli": "MLM2222222", "sku": "ABC"})
+    assert r.status_code == 409
+
+
+def test_agregar_publicacion_avisa_si_esta_ignorada_o_el_producto_eliminado(db):
+    r = _cliente().post("/meli-stock/publicaciones", json={"id_meli": "MLM1111111", "sku": "VIEJO"})
+    assert r.status_code == 201
+    advertencia = r.json()["advertencia"]
+    assert "ignorados" in advertencia and "eliminado" in advertencia
+
+
+def test_editar_publicacion(db):
+    c = _cliente("ana")
+    r = c.put("/meli-stock/publicaciones/MLM2222222", json={"sku": "xyz"})
+    assert r.status_code == 200 and db.skus["MLM2222222"] == "XYZ" and r.json()["cambio"] is True
+    assert db.bitacora[-1][0] == "ana" and "ABC" in db.bitacora[-1][1] and "XYZ" in db.bitacora[-1][1]
+    n = len(db.bitacora)
+    r = c.put("/meli-stock/publicaciones/MLM2222222", json={"sku": "XYZ"})
+    assert r.status_code == 200 and r.json()["cambio"] is False and len(db.bitacora) == n
+    assert c.put("/meli-stock/publicaciones/MLM9999999", json={"sku": "ABC"}).status_code == 404
+    assert c.put("/meli-stock/publicaciones/MLM2222222", json={"sku": "NOEXISTE"}).status_code == 422
+
+
+def test_quitar_publicacion(db):
+    c = _cliente()
+    assert c.delete("/meli-stock/publicaciones/MLM2222222").status_code == 200
+    assert "MLM2222222" not in db.skus
+    assert c.delete("/meli-stock/publicaciones/MLM2222222").status_code == 404
+
+
+def test_importar_publicaciones_por_lote(db):
+    db.productos["NUEVO1"] = {"nombre": "Nuevo 1", "stock_bodega": 3, "eliminado": 0}
+    texto = "\n".join([
+        "# comentario",
+        "mlm1000001 nuevo1",
+        "ABC, MLM1000002",
+        "MLM2222222 ABC",           # ya asignada al mismo SKU
+        "MLM1000003 NOEXISTE",      # SKU inexistente
+        "linea rota sin mlm",
+        "MLM1000001 NUEVO1",        # duplicada dentro del mismo lote
+    ])
+    r = _cliente("ana").post("/meli-stock/publicaciones/lote", json={"texto": texto})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["resumen"] == {"lineas": 6, "agregadas": 2, "omitidas": 4}
+    assert {x["id_meli"] for x in body["agregadas"]} == {"MLM1000001", "MLM1000002"}
+    assert db.skus["MLM1000001"] == "NUEVO1" and db.skus["MLM1000002"] == "ABC"
+    motivos = [o["motivo"] for o in body["omitidas"]]
+    assert any("ya está asignada" in m for m in motivos)
+    assert any("no existe" in m for m in motivos)
+    assert any("código de MeLi y el SKU" in m for m in motivos)
+    assert db.bitacora[-1][0] == "ana"
+
+
+def test_importar_lote_sin_lineas_utiles_da_422(db):
+    r = _cliente().post("/meli-stock/publicaciones/lote", json={"texto": "\n# solo comentario\n"})
+    assert r.status_code == 422

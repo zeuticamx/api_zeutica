@@ -73,6 +73,14 @@ def _leer_todo(request: Request) -> dict:
                     "FROM meli_stock_multiplicadores m LEFT JOIN publicaciones_meli p ON p.id_meli = m.id_meli "
                     "ORDER BY m.multiplicador, m.id_meli")
         mults = cur.fetchall()
+        cur.execute("SELECT p.id_meli, p.sku, pr.nombre, pr.stock_bodega, pr.eliminado, "
+                    "CASE WHEN i.id_meli IS NULL THEN 0 ELSE 1 END AS ignorado, m.multiplicador "
+                    "FROM publicaciones_meli p "
+                    "LEFT JOIN productos pr ON pr.sku = p.sku "
+                    "LEFT JOIN meli_stock_ignorados i ON i.id_meli = p.id_meli "
+                    "LEFT JOIN meli_stock_multiplicadores m ON m.id_meli = p.id_meli "
+                    "ORDER BY p.id_meli")
+        publicaciones = cur.fetchall()
     finally:
         cur.close()
         conn.close()
@@ -83,6 +91,15 @@ def _leer_todo(request: Request) -> dict:
     lista_mul = [{"id_meli": f["id_meli"], "multiplicador": int(f["multiplicador"]), "sku": f.get("sku"),
                   "actualizado_por": f.get("actualizado_por"), "actualizado_en": _iso(f.get("actualizado_en"))}
                  for f in mults]
+    lista_pub = [{
+        "id_meli": f["id_meli"],
+        "sku": f["sku"],
+        "nombre": f.get("nombre"),
+        "stock_bodega": None if f.get("stock_bodega") is None else int(f["stock_bodega"]),
+        "eliminado": bool(f.get("eliminado") or 0),
+        "ignorado": bool(f.get("ignorado") or 0),
+        "multiplicador": None if f.get("multiplicador") is None else int(f["multiplicador"]),
+    } for f in publicaciones]
     ids_ign = {f["id_meli"] for f in lista_ign}
     return {
         "habilitado": bool(cfg["habilitado"]),
@@ -95,6 +112,8 @@ def _leer_todo(request: Request) -> dict:
         "reglas_defecto": dict(meli_stock.REGLAS_DEFECTO),
         "ignorados": lista_ign,
         "multiplicadores": lista_mul,
+        # Mapeo publicación MeLi → SKU (tabla publicaciones_meli que consulta el job en mapa_db).
+        "publicaciones": lista_pub,
         # Ignorado gana sobre multiplicador: estos multiplicadores no se usan mientras sigan ignorados.
         "en_ambas": sorted(ids_ign & {f["id_meli"] for f in lista_mul}),
         "ultimo": meli_stock.LAST_RUN,
@@ -112,6 +131,193 @@ def _a_422(fn, valor):
 def _publicacion_conocida(cursor, id_meli: str) -> bool:
     cursor.execute("SELECT sku FROM publicaciones_meli WHERE id_meli = %s", (id_meli,))
     return cursor.fetchone() is not None
+
+
+def _resolver_sku(cursor, valor) -> tuple:
+    """(sku_canonico, eliminado, nombre) del catálogo productos; ValueError si no existe.
+
+    El job cruza `productos.sku = publicaciones_meli.sku` de forma exacta, así que se guarda
+    el SKU tal como está en `productos` (sin importar mayúsculas/espacios con los que se escribió).
+    """
+    texto = str(valor or "").strip()
+    if not texto:
+        raise ValueError("Escribe el SKU del producto")
+    if len(texto) > 50:
+        raise ValueError("El SKU no puede tener más de 50 caracteres")
+    cursor.execute("SELECT sku, nombre, eliminado FROM productos WHERE UPPER(TRIM(sku)) = %s",
+                   (texto.upper(),))
+    fila = cursor.fetchone()
+    if not fila:
+        raise ValueError(f"El SKU {texto} no existe en el catálogo de productos")
+    return fila["sku"], bool(fila.get("eliminado") or 0), fila.get("nombre")
+
+
+def _resolver_sku_o_422(cursor, valor) -> tuple:
+    try:
+        return _resolver_sku(cursor, valor)
+    except ValueError as err:
+        raise HTTPException(status_code=422, detail=str(err))
+
+
+def _aviso_publicacion(cursor, id_meli: str, eliminado: bool):
+    avisos = []
+    if eliminado:
+        avisos.append("El SKU está eliminado del catálogo de productos")
+    cursor.execute("SELECT 1 FROM meli_stock_ignorados WHERE id_meli = %s", (id_meli,))
+    if cursor.fetchone():
+        avisos.append("La publicación está en ignorados: el job no le publicará stock")
+    return " · ".join(avisos) or None
+
+
+class PublicacionIn(BaseModel):
+    id_meli: str = Field(min_length=1, max_length=40)
+    sku: str = Field(min_length=1, max_length=50)
+
+
+class SkuIn(BaseModel):
+    sku: str = Field(min_length=1, max_length=50)
+
+
+class LotePublicacionesIn(BaseModel):
+    texto: str = Field(min_length=1, max_length=100000)
+
+
+@router.post("/meli-stock/publicaciones", status_code=201)
+async def agregar_publicacion(datos: PublicacionIn, usuario: str = Depends(usuario_autenticado)):
+    """Asigna un SKU del catálogo a una publicación de MeLi (mapa que usa el job)."""
+    id_meli = _a_422(meli_stock.normalizar_id_meli, datos.id_meli)
+    conn = get_db_connection()
+    cursor = conn.cursor(dictionary=True)
+    try:
+        sku, eliminado, nombre = _resolver_sku_o_422(cursor, datos.sku)
+        cursor.execute("SELECT sku FROM publicaciones_meli WHERE id_meli = %s", (id_meli,))
+        existente = cursor.fetchone()
+        if existente:
+            conn.rollback()
+            raise HTTPException(status_code=409,
+                                detail=f"{id_meli} ya está asignada al SKU {existente['sku']}; cámbiala en lugar de agregarla")
+        cursor.execute("INSERT INTO publicaciones_meli (sku, id_meli) VALUES (%s, %s)", (sku, id_meli))
+        advertencia = _aviso_publicacion(cursor, id_meli, eliminado)
+        conn.commit()
+    except mysql.connector.Error as err:
+        conn.rollback()
+        if getattr(err, "errno", None) == 1062:
+            raise HTTPException(status_code=409, detail=f"{id_meli} ya está asignada a otro SKU")
+        raise HTTPException(status_code=500, detail=detalle_error_db(err, "Error de base de datos"))
+    finally:
+        cursor.close()
+        conn.close()
+    mov_reg.registrar_movimiento(usuario, f"Stock MeLi: {id_meli} asignada al SKU {sku}", SECCION)
+    return {"id_meli": id_meli, "sku": sku, "nombre": nombre, "advertencia": advertencia}
+
+
+@router.post("/meli-stock/publicaciones/lote")
+async def importar_publicaciones(datos: LotePublicacionesIn, usuario: str = Depends(usuario_autenticado)):
+    """Alta masiva: una línea por publicación con 'MLM... SKU' (o 'SKU MLM...').
+
+    No pisa asignaciones existentes: los códigos ya asignados se reportan en `omitidas` con su motivo.
+    Las líneas inválidas también se omiten sin abortar el resto.
+    """
+    lineas = datos.texto.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    validas = [(n, ln.strip()) for n, ln in enumerate(lineas, start=1)
+               if ln.strip() and not ln.strip().startswith("#")]
+    if not validas:
+        raise HTTPException(status_code=422, detail="No hay líneas para importar (los renglones vacíos y los que empiezan con # se ignoran)")
+    if len(validas) > meli_stock.MAX_LINEAS_LOTE:
+        raise HTTPException(status_code=422,
+                            detail=f"Máximo {meli_stock.MAX_LINEAS_LOTE} líneas por importación")
+    agregadas, omitidas = [], []
+    conn = get_db_connection()
+    cursor = conn.cursor(dictionary=True)
+    try:
+        for numero, linea in validas:
+            try:
+                id_meli, sku_texto = meli_stock.parsear_linea_publicacion(linea)
+            except ValueError as err:
+                omitidas.append({"linea": numero, "texto": linea, "motivo": str(err)})
+                continue
+            try:
+                sku, eliminado, nombre = _resolver_sku(cursor, sku_texto)
+            except ValueError as err:
+                omitidas.append({"linea": numero, "texto": linea, "motivo": str(err)})
+                continue
+            cursor.execute("SELECT sku FROM publicaciones_meli WHERE id_meli = %s", (id_meli,))
+            existente = cursor.fetchone()
+            if existente:
+                motivo = (f"{id_meli} ya está asignada al mismo SKU {sku}" if existente["sku"] == sku
+                          else f"{id_meli} ya está asignada al SKU {existente['sku']}")
+                omitidas.append({"linea": numero, "texto": linea, "motivo": motivo})
+                continue
+            cursor.execute("INSERT INTO publicaciones_meli (sku, id_meli) VALUES (%s, %s)", (sku, id_meli))
+            agregadas.append({"id_meli": id_meli, "sku": sku, "nombre": nombre,
+                              "advertencia": _aviso_publicacion(cursor, id_meli, eliminado)})
+        conn.commit()
+    except mysql.connector.Error as err:
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=detalle_error_db(err, "Error de base de datos"))
+    finally:
+        cursor.close()
+        conn.close()
+    if agregadas:
+        mov_reg.registrar_movimiento(
+            usuario, f"Stock MeLi: {len(agregadas)} publicación(es) asignada(s) por importación masiva", SECCION)
+    return {"agregadas": agregadas, "omitidas": omitidas,
+            "resumen": {"lineas": len(validas), "agregadas": len(agregadas), "omitidas": len(omitidas)}}
+
+
+@router.put("/meli-stock/publicaciones/{id_meli}")
+async def guardar_publicacion(id_meli: str, datos: SkuIn, usuario: str = Depends(usuario_autenticado)):
+    """Cambia el SKU asignado a una publicación ya mapeada."""
+    id_meli = _a_422(meli_stock.normalizar_id_meli, id_meli)
+    conn = get_db_connection()
+    cursor = conn.cursor(dictionary=True)
+    try:
+        sku, eliminado, nombre = _resolver_sku_o_422(cursor, datos.sku)
+        cursor.execute("SELECT sku FROM publicaciones_meli WHERE id_meli = %s FOR UPDATE", (id_meli,))
+        fila = cursor.fetchone()
+        if not fila:
+            conn.rollback()
+            raise HTTPException(status_code=404, detail=f"{id_meli} no tiene SKU asignado")
+        anterior = fila["sku"]
+        advertencia = _aviso_publicacion(cursor, id_meli, eliminado)
+        if anterior != sku:
+            cursor.execute("UPDATE publicaciones_meli SET sku = %s WHERE id_meli = %s", (sku, id_meli))
+        conn.commit()
+    except mysql.connector.Error as err:
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=detalle_error_db(err, "Error de base de datos"))
+    finally:
+        cursor.close()
+        conn.close()
+    if anterior != sku:
+        mov_reg.registrar_movimiento(
+            usuario, f"Stock MeLi: publicación {id_meli} cambió de SKU {anterior} a {sku}", SECCION)
+    return {"id_meli": id_meli, "sku": sku, "nombre": nombre, "advertencia": advertencia,
+            "cambio": anterior != sku}
+
+
+@router.delete("/meli-stock/publicaciones/{id_meli}")
+async def quitar_publicacion(id_meli: str, usuario: str = Depends(usuario_autenticado)):
+    """Quita la asignación de una publicación (el job la reportará como sin SKU)."""
+    id_meli = _a_422(meli_stock.normalizar_id_meli, id_meli)
+    conn = get_db_connection()
+    cursor = conn.cursor(dictionary=True)
+    try:
+        cursor.execute("SELECT sku FROM publicaciones_meli WHERE id_meli = %s", (id_meli,))
+        fila = cursor.fetchone()
+        if not fila:
+            conn.rollback()
+            raise HTTPException(status_code=404, detail=f"{id_meli} no tiene SKU asignado")
+        cursor.execute("DELETE FROM publicaciones_meli WHERE id_meli = %s", (id_meli,))
+        conn.commit()
+    except mysql.connector.Error as err:
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=detalle_error_db(err, "Error de base de datos"))
+    finally:
+        cursor.close()
+        conn.close()
+    mov_reg.registrar_movimiento(usuario, f"Stock MeLi: asignación de {id_meli} (SKU {fila['sku']}) quitada", SECCION)
+    return {"id_meli": id_meli, "eliminado": True}
 
 
 @router.get("/meli-stock/config")

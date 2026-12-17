@@ -333,6 +333,22 @@ def test_ficha_de_cliente_ajeno_da_200_con_campos_de_s1_sin_filtrar_internos(cli
     assert cuerpo["puede_editar"] is True  # cartera abierta: un vendedor puede operar clientes ajenos
 
 
+def test_ficha_filtra_interacciones_por_cotizacion(client, db):
+    db.respuestas.append(("FROM crm_interacciones WHERE cliente_id", [
+        {"id": 9, "notas": "de la cotización", "cotizacion_codigo": "ZTC-1"},
+    ]))
+    r = client.get("/crm/clientes/3", params={"cotizacion_codigo": " ztc-1 "}, headers=ANA)
+    assert r.status_code == 200
+    assert r.json()["interacciones"][0]["cotizacion_codigo"] == "ZTC-1"
+    consulta, params = [e for e in db.ejecutados if "FROM crm_interacciones WHERE cliente_id" in e[0]][-1]
+    assert "cotizacion_codigo = %s" in consulta and params == (3, "ZTC-1")
+    # Sin filtro (o vacío) sigue devolviendo todas las interacciones del cliente.
+    r2 = client.get("/crm/clientes/3", params={"cotizacion_codigo": "  "}, headers=ANA)
+    assert r2.status_code == 200
+    consulta2, params2 = [e for e in db.ejecutados if "FROM crm_interacciones WHERE cliente_id" in e[0]][-1]
+    assert "cotizacion_codigo = %s" not in consulta2 and params2 == (3,)
+
+
 def test_ficha_inexistente_da_404(client, db):
     assert client.get("/crm/clientes/999", headers=ANA).status_code == 404
 
@@ -606,6 +622,13 @@ def test_cambio_de_etapa_en_la_misma_captura(client, db):
     assert db.commits == 1
 
 
+def test_etapa_seguimiento_a_cotizacion(client, db):
+    r = client.patch("/crm/clientes/3/etapa", json={"etapa": "seg_cotizacion"}, headers=ANA)
+    assert r.status_code == 200 and r.json()["etapa"] == "seg_cotizacion"
+    assert db.cartera[3]["etapa"] == "seg_cotizacion"
+    assert db.historial == [(3, "en_seguimiento", "seg_cotizacion", "ana")]
+
+
 def test_perdido_guarda_motivo_y_otras_etapas_lo_limpian(client, db):
     r = client.patch("/crm/clientes/3/etapa", json={"etapa": "perdido", "motivo_perdida": " precio "}, headers=ANA)
     assert r.status_code == 200 and r.json()["cambio"] is True
@@ -822,11 +845,12 @@ def test_armar_embudo_ordena_etapas_rellena_ceros_y_calcula_cierre():
         movimientos=[{"etapa": "ganado", "total": 3}, {"etapa": "perdido", "total": 1}],
     )
     assert [x["etapa"] for x in e["etapas"]] == list(crm_metricas.ETAPAS)
-    assert [x["actual"] for x in e["etapas"]] == [5, 0, 3, 2, 0]
-    assert e["etapas"][3]["entradas_periodo"] == 3 and e["etapas"][3]["label"] == "Cerrado / Ganado"
+    assert [x["actual"] for x in e["etapas"]] == [5, 0, 3, 0, 2, 0]
+    assert e["etapas"][4]["entradas_periodo"] == 3 and e["etapas"][4]["label"] == "Cerrado / Ganado"
+    assert e["etapas"][3]["label"] == "Seguimiento a cotización"
     assert e["total"] == 10
     assert e["tasa_cierre"] == 0.75
-    assert e["por_vendedor"][0] == {"vendedor": "ana", "total": 7, "contacto_inicial": 5, "en_seguimiento": 0, "cotizado": 0, "ganado": 2, "perdido": 0}
+    assert e["por_vendedor"][0] == {"vendedor": "ana", "total": 7, "contacto_inicial": 5, "en_seguimiento": 0, "cotizado": 0, "seg_cotizacion": 0, "ganado": 2, "perdido": 0}
 
 
 def test_armar_embudo_sin_cierres_no_inventa_tasa():
