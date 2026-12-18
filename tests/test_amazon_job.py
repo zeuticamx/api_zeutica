@@ -53,6 +53,68 @@ def test_fba_respeta_catalogo_y_multiplicadores():
         assert fila["costo"] == 10 and fila["es_nueva"] and fila["valida"]
 
 
+def test_equivalencia_amazon_y_sku_aprobado_tienen_precedencia():
+    raw = {"id_venta": "1", "codigo": "PACK-RAW", "producto": "Prod",
+           "cantidad": 2, "estado": "ok", "es_full": 0}
+    costos = {"SKU-NUEVO": 10, "SKU-APROBADO": 8}
+    eq = {"PACK-RAW": {"sku": "SKU-NUEVO", "multiplicador": 3}}
+    (mapeada,) = job.agrupar_lineas([raw], costos, set(), {}, set(), eq)
+    assert mapeada["sku"] == "SKU-NUEVO" and mapeada["cantidad_final"] == 6
+    aprobadas = {"1|PACK-RAW": "SKU-APROBADO"}
+    (aprobada,) = job.agrupar_lineas([raw], costos, set(), {}, set(), eq, aprobadas)
+    assert aprobada["sku"] == "SKU-APROBADO" and aprobada["cantidad_final"] == 6
+
+
+def test_amazon_sku_desconocido_se_marca_pendiente():
+    raw = {"id_venta": "1", "codigo": "NO-EXISTE_4", "producto": "Prod",
+           "cantidad": 2, "estado": "ok", "es_full": 0}
+    (fila,) = job.agrupar_lineas([raw], {}, set(), {}, set())
+    assert fila["sin_sku"] is True and fila["valida"] is True
+    assert fila["sku"] == "NO-EXISTE_4" and fila["multiplicador"] == 4
+    assert fila["cantidad_final"] == 8
+
+
+def test_amazon_reusa_fila_legacy_bajo_sku_base():
+    raw = {"id_venta": "1", "codigo": "ABC_3", "estado": "ok",
+           "cantidad": 2, "es_full": 0}
+    registro = {"1|ABC": {"descontado": True, "cantidad": 6}}
+    (fila,) = job.agrupar_lineas([raw], {}, {"1|ABC"}, registro, {"1"})
+    assert fila["sku"] == "ABC" and fila["ya_descontada"] is True
+    assert fila["sin_sku"] is True and not fila["es_nueva"]
+
+
+def test_amazon_registra_incidencia_tambien_en_reintento(monkeypatch):
+    from servicios import ventas_sin_descontar_db as vsd
+
+    class Cur:
+        rowcount = 0
+        def __init__(self): self.queries = []
+        def execute(self, q, p=None): self.queries.append((" ".join(q.split()), p)); self.rowcount = 0
+        def fetchone(self): return None
+        def close(self): pass
+
+    class Conn:
+        def __init__(self, cur): self.cur = cur
+        def cursor(self, *a, **k): return self.cur
+        def commit(self): pass
+        def rollback(self): pass
+        def close(self): pass
+
+    cur = Cur()
+    monkeypatch.setattr(job, "get_db_connection", lambda: Conn(cur))
+    guardadas = []
+    monkeypatch.setattr(vsd, "registrar_incidencias", lambda c, o, items: guardadas.extend(items) or {
+        "insertadas": 1, "grupos_nuevos": ["RAW-AMZ"],
+    })
+    linea = {"id_venta": "A1", "codigo": "RAW-AMZ", "sku": "RAW-AMZ", "producto": "Prod",
+             "cantidad": 2, "cantidad_final": 2, "multiplicador": 1, "fecha": "2026-12-18",
+             "valida": True, "sin_sku": True, "ya_descontada": False, "es_nueva": False}
+    stats = job.aplicar_ventas([linea], False)
+    assert stats["sin_sku"] == 1 and stats["incidencias_nuevas"] == 1
+    assert guardadas[0]["codigo_origen"] == "RAW-AMZ" and guardadas[0]["piezas"] == 2
+    assert not any(q.startswith("UPDATE productos") for q, _ in cur.queries)
+
+
 def test_fba_reintento_y_cancelacion_usan_sku_interno():
     linea = {"id_venta": "1", "codigo": "ABCFBA", "estado": "ok", "cantidad": 2}
     registro = {"1|ABC": {"descontado": True, "cantidad": 2}}
@@ -154,3 +216,12 @@ def test_resumen_ventas_solo_del_dia_atrasadas_solo_en_inventario():
     assert "<code>DIA</code>" in texto and "<code>VIEJA</code>" not in texto.replace("Atrasadas", "")
     assert "Atrasadas" in texto and "Totales del día" in texto
     assert texto.count("ABC: −") == 1 and "−2 pza" in texto.replace("(s)", " pza")
+
+
+def test_resumen_amazon_no_presenta_sku_desconocido_como_descuento_hecho():
+    ahora = datetime(2026, 10, 8, 13, 0, tzinfo=ZoneInfo("America/Mexico_City"))
+    linea = _linea_amazon("RAW1", "2026-10-08")
+    linea.update({"codigo": "RAW_AMZ", "sin_sku": True, "sin_costo": True})
+    texto = "\n".join(job.build_resumen([linea], ahora))
+    assert "Sin SKU en catálogo" in texto and "RAW_AMZ" in texto
+    assert "Inventario a descontar por SKU" not in texto

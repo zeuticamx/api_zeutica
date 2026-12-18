@@ -21,6 +21,9 @@ import mysql.connector
 from dotenv import load_dotenv
 
 from servicios.sku_logica import SUFIJO_MELI, codigo_venta
+from servicios.ventas_sin_descontar_logica import (
+    ORIGEN_MELI, clave_equivalencia, texto_grupos_nuevos,
+)
 
 load_dotenv()
 
@@ -46,9 +49,15 @@ def _alert_chat() -> str:
 
 # ---------- Lógica pura (testeable) ----------
 
-def limpiar_ordenes(paginas: list, costos: dict | None = None) -> list:
-    """Aplana páginas de orders/search a una fila por orden+sku_mod (suma duplicados)."""
+def limpiar_ordenes(paginas: list, costos: dict | None = None,
+                    equivalencias: dict | None = None) -> list:
+    """Aplana páginas de orders/search a una fila por orden+sku_mod (suma duplicados).
+
+    `equivalencias` es {CLAVE_CODIGO: {sku, multiplicador}} (códigos ya ligados a un SKU);
+    manda sobre la resolución normal si su SKU destino existe en `costos`.
+    """
     costos = costos or {}
+    equivalencias = equivalencias or {}
     por_clave: dict = {}
     for pagina in paginas:
         for orden in (pagina.get("results") or []):
@@ -82,12 +91,34 @@ def limpiar_ordenes(paginas: list, costos: dict | None = None) -> list:
                             mult = n
                     except ValueError:
                         pass
+                es_multiplo = not literal and not es_full and bool(re.search(r"_[0-9]+$", limpio))
+                eq = equivalencias.get(clave_equivalencia(codigo)) if equivalencias else None
+                sku_registro = sku_mod
+                if eq and eq.get("sku") and eq["sku"] in costos:
+                    sku_mod = str(eq["sku"]).strip()
+                    sku_registro = sku_mod
+                    try:
+                        mult = max(1, int(eq.get("multiplicador") or 1))
+                    except (TypeError, ValueError):
+                        mult = 1
+                    es_multiplo = mult > 1
+                elif sku_mod not in costos and not es_full:
+                    # Conserva una partida por código externo sin catálogo. La base
+                    # interpretada puede colisionar (ABC_2 y ABC_3); la vista sigue
+                    # mostrando sku_mod, pero la fila de venta debe ser única por raw.
+                    sku_registro = codigo
                 cantidad = int(float(oi.get("quantity") or 0))
                 unit = float(oi.get("unit_price") or 0)
                 fee = float(oi.get("sale_fee") or 0)
                 bruto = round(unit * cantidad, 2)
                 precio = round((unit - fee) * cantidad, 2)
+                # Dos códigos externos sin catálogo pueden caer en la misma base
+                # (p. ej. ABC_2 y ABC_3). No los fusionamos: la equivalencia se
+                # administra por el código crudo y cada una debe conservarse.
+                eq_resuelta = bool(eq and eq.get("sku") in costos)
                 clave = f"{orden.get('id')}|{sku_mod}"
+                if sku_mod not in costos and not eq_resuelta:
+                    clave += f"|sin-sku:{codigo}"
                 if clave in por_clave:
                     p = por_clave[clave]
                     p["cantidad"] += cantidad
@@ -101,12 +132,13 @@ def limpiar_ordenes(paginas: list, costos: dict | None = None) -> list:
                     "id_venta": str(orden.get("id")), "pack_id": str(orden.get("pack_id")) if orden.get("pack_id") else None,
                     "shipping_id": str((orden.get("shipping") or {}).get("id")) if (orden.get("shipping") or {}).get("id") else None,
                     "payment_id": pago.get("id"), "codigo": codigo, "sku_mod": sku_mod,
+                    "sku_registro": sku_registro,
                     "producto": item.get("title") or "", "cantidad": cantidad, "multiplicador": mult,
                     "cantidad_final": cantidad * mult, "bruto": bruto, "precio": precio,
                     "fecha": fecha, "hora": hora,
                     "nombre_comprador": ((orden.get("buyer") or {}).get("nickname")) or "",
                     "otros": pago.get("payment_type") or "", "es_full": 1 if es_full else 0,
-                    "es_multiplo": not literal and not es_full and bool(re.search(r"_[0-9]+$", limpio)),
+                    "es_multiplo": es_multiplo,
                 }
     return list(por_clave.values())
 
@@ -121,7 +153,14 @@ def enriquecer_lineas(lineas: list, costos: dict, envios: dict, registro: dict) 
     for l in lineas:
         existe = l.get("sku_mod") in costos
         costo = costos.get(l.get("sku_mod"), 0) if existe else 0
-        clave = f"{l['id_venta']}|{l.get('sku_mod')}"
+        sku_registro = l.get("sku_registro") or l.get("sku_mod")
+        clave = f"{l['id_venta']}|{sku_registro}"
+        # Compatibilidad con filas agregadas por versiones anteriores del job:
+        # SKU_N pudo haberse guardado bajo su base y quedar marcado como descontado.
+        clave_base = f"{l['id_venta']}|{l.get('sku_mod')}"
+        if clave not in registro and clave_base in registro:
+            sku_registro = l.get("sku_mod")
+            clave = clave_base
         ya_reg = clave in registro
         ya_desc = registro.get(clave) is True
         tipo = envios.get(l["shipping_id"]) if l.get("shipping_id") else None
@@ -137,7 +176,8 @@ def enriquecer_lineas(lineas: list, costos: dict, envios: dict, registro: dict) 
         # Regla: Full nunca se descuenta de bodega (se da de baja al mandar al
         # almacén). Vale por sufijo del SKU o por logística fulfillment de MeLi.
         a_descontar = (not l.get("es_full")) and tipo != "fulfillment" and (not ya_desc)
-        out.append({**l, "costo": costo, "sin_costo": (not existe) or costo <= 0,
+        out.append({**l, "sku_registro": sku_registro, "costo": costo, "sin_costo": (not existe) or costo <= 0,
+                    "sin_sku": not existe,
                     "tipo_logistica": tipo, "canal": canal, "es_flex": tipo == "self_service",
                     "alerta_logistica": alerta, "es_nueva": not ya_reg, "ya_descontada": ya_desc,
                     "a_descontar": a_descontar})
@@ -171,7 +211,8 @@ def calcular_margenes(lineas: list, pagos: dict) -> list:
             else:
                 precio = r2(neto * float(l.get("bruto") or 0) / bruto_tot) if bruto_tot > 0 else r2(neto / len(ls))
                 acum += precio
-            upd.append({"id_venta": l["id_venta"], "sku_mod": l["sku_mod"], "precio": precio})
+                upd.append({"id_venta": l["id_venta"], "sku_mod": l["sku_mod"],
+                            "sku_registro": l.get("sku_registro") or l["sku_mod"], "precio": precio})
         prod = " + ".join(l.get("producto", "") for l in ls)
         cod = ", ".join(l.get("codigo", "") for l in ls)
         msg = None
@@ -237,7 +278,7 @@ def build_reporte(lineas: list, margenes: list, ahora=None) -> list:
             out.append(f"\n📌 <b>Atrasadas</b> — {ordenes(atrasadas)} orden(es) · {int(suma(atrasadas, piezas))} pzas · "
                        f"{money(suma(atrasadas, lambda l: l.get('precio')))} de días previos (registradas y descontadas, ver inventario).")
         por_sku: dict = {}
-        for l in [x for x in nuevas if x.get("a_descontar")]:
+        for l in [x for x in nuevas if x.get("a_descontar") and not x.get("sin_sku")]:
             por_sku[l["sku_mod"]] = por_sku.get(l["sku_mod"], 0) + piezas(l)
         if por_sku:
             out.append("\n🧮 <b>Inventario a descontar por SKU</b> (día + atrasadas, bodega propia, incluye Flex)")
@@ -249,7 +290,7 @@ def build_reporte(lineas: list, margenes: list, ahora=None) -> list:
         out.append(f"\n---\n📈 <b>Totales del día</b>\n🛒 Órdenes: {n_ord} (Flex: {flex} · Full: {full} · Otras: {n_ord - flex - full})\n"
                    f"🔢 Piezas vendidas: {int(suma(del_dia, piezas))}\n💵 Neto recibido: {money(suma(net, lambda n: n.get('net_received_amount')))}\n"
                    f"📉 Utilidad est.: {money(suma(net, lambda n: n.get('utilidad')))}")
-    sin_costo_lineas = [x for x in del_dia if x.get("sin_costo")]
+    sin_costo_lineas = [x for x in del_dia if x.get("sin_costo") and not x.get("sin_sku")]
     if sin_costo_lineas:
         out.append("\n⚠️ <b>Sin costo</b>:")
         for l in sin_costo_lineas:
@@ -258,6 +299,15 @@ def build_reporte(lineas: list, margenes: list, ahora=None) -> list:
                 desc = desc[:37] + "..."
             out.append(f"⚠️ <code>{esc(l['id_venta'])}</code> · {esc(l.get('sku_mod'))} · {esc(desc)} · "
                        f"×{piezas(l)} · {money(l.get('precio'))} · sin costo")
+    sin_sku_lineas = [x for x in del_dia if x.get("sin_sku")]
+    if sin_sku_lineas:
+        out.append("\n❓ <b>Sin SKU en catálogo (no se descontó inventario)</b>:")
+        for l in sin_sku_lineas:
+            desc = str(l.get("producto") or "").strip().replace("\n", " ")
+            if len(desc) > 40:
+                desc = desc[:37] + "..."
+            out.append(f"❓ <code>{esc(l['id_venta'])}</code> · {esc(l.get('codigo'))} · {esc(desc)} · "
+                       f"×{piezas(l)} · {money(l.get('precio'))}")
     incong = [l for l in del_dia if l.get("alerta_logistica")]
     if incong:
         out.append("\n🚧 <b>Revisar logística</b>:")
@@ -423,6 +473,7 @@ def get_db_connection():
 
 
 def cargar_contexto() -> tuple:
+    from servicios import ventas_sin_descontar_db as vsd
     conn = get_db_connection()
     cur = conn.cursor(dictionary=True)
     try:
@@ -434,7 +485,8 @@ def cargar_contexto() -> tuple:
         registro = {f"{f['id_ventas']}|{str(f.get('sku') or '').strip()}":
                     int(f.get("inventario_descontado") or 0) == 1
                     for f in cur.fetchall() if f.get("id_ventas") is not None}
-        return costos, registro
+        equivalencias = vsd.cargar_equivalencias(cur, ORIGEN_MELI)
+        return costos, registro, equivalencias
     finally:
         cur.close()
         conn.close()
@@ -446,13 +498,15 @@ def aplicar_ventas(lineas: list, dry_run: bool, cambios_oficina: list | None = N
     Cada descuento de stock_bodega descuenta también la tarjeta «Oficina» de ubicaciones; los
     movimientos se agregan a `cambios_oficina` para que el llamador avise tras el commit."""
     from servicios import ubicacion_oficina
-    stats = {"nuevas": 0, "descontadas": 0, "sin_stock": 0, "potenciales": 0, "dry_run": dry_run}
+    stats = {"nuevas": 0, "descontadas": 0, "sin_stock": 0, "sin_sku": 0,
+             "potenciales": 0, "dry_run": dry_run}
     if dry_run:
         stats["nuevas"] = sum(1 for l in lineas if l.get("es_nueva"))
         return stats
     conn = get_db_connection()
     cur = conn.cursor()
     try:
+        incidencias = []
         for l in lineas:
             cur.execute(
                 """INSERT INTO ventasRegistro
@@ -460,19 +514,32 @@ def aplicar_ventas(lineas: list, dry_run: bool, cambios_oficina: list | None = N
                     plataforma, costo_unitario, es_full)
                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,'MERCADOLIBRE',%s,%s)
                    ON DUPLICATE KEY UPDATE cantidad = VALUES(cantidad), fecha = VALUES(fecha)""",
-                (l["id_venta"], l.get("producto", ""), l.get("sku_mod"), l.get("cantidad_final"),
+                 (l["id_venta"], l.get("producto", ""), l.get("sku_registro") or l.get("sku_mod"), l.get("cantidad_final"),
                  l.get("precio", 0), l.get("fecha"), l.get("nombre_comprador", ""), l.get("otros", ""),
                  l.get("costo", 0), l.get("es_full", 0)))
             if l.get("es_nueva"):
                 stats["nuevas"] += 1
-            if l.get("a_descontar"):
+            if l.get("sin_sku") and l.get("a_descontar") and not l.get("es_full") \
+                    and not l.get("ya_descontada"):
+                stats["sin_sku"] += 1
+                incidencias.append({
+                    "id_venta": l.get("id_venta"),
+                    "codigo_origen": l.get("codigo"),
+                    "sku_venta": l.get("sku_registro") or l.get("sku_mod"),
+                    "producto": l.get("producto"),
+                    "unidades": l.get("cantidad"),
+                    "multiplicador": l.get("multiplicador"),
+                    "piezas": l.get("cantidad_final"),
+                    "fecha_venta": l.get("fecha"),
+                })
+            if l.get("a_descontar") and not l.get("sin_sku"):
                 cur.execute(
                     """UPDATE productos p JOIN ventasRegistro v ON v.sku = p.sku
                        SET p.stock_bodega = p.stock_bodega - v.cantidad, v.inventario_descontado = 1
                        WHERE v.id_ventas = %s AND v.sku = %s AND v.plataforma = 'MERCADOLIBRE'
                          AND v.es_full = 0 AND v.inventario_descontado = 0
                          AND COALESCE(p.stock_bodega, 0) >= v.cantidad""",
-                    (l["id_venta"], l.get("sku_mod")))
+                     (l["id_venta"], l.get("sku_registro") or l.get("sku_mod")))
                 if cur.rowcount:
                     stats["descontadas"] += 1
                     if cambios_oficina is not None:
@@ -492,6 +559,10 @@ def aplicar_ventas(lineas: list, dry_run: bool, cambios_oficina: list | None = N
                     (l.get("codigo"), l.get("producto", ""), l["id_venta"], l.get("cantidad", 0),
                      l.get("fecha"), l.get("nombre_comprador", ""), l.get("precio", 0), l.get("costo", 0)))
                 stats["potenciales"] += cur.rowcount
+        registro_incidencias = {"insertadas": 0, "grupos_nuevos": []}
+        if incidencias:
+            from servicios import ventas_sin_descontar_db as vsd
+            registro_incidencias = vsd.registrar_incidencias(cur, ORIGEN_MELI, incidencias)
         conn.commit()
     except Exception:
         conn.rollback()
@@ -499,6 +570,8 @@ def aplicar_ventas(lineas: list, dry_run: bool, cambios_oficina: list | None = N
     finally:
         cur.close()
         conn.close()
+    stats["incidencias_nuevas"] = registro_incidencias["insertadas"]
+    stats["grupos_nuevos"] = registro_incidencias["grupos_nuevos"]
     return stats
 
 
@@ -515,7 +588,7 @@ def aplicar_netos(margenes: list) -> tuple:
                 try:
                     cur.execute("UPDATE ventasRegistro SET precio = %s WHERE id_ventas = %s AND sku = %s "
                                 "AND plataforma = 'MERCADOLIBRE'",
-                                (ln["precio"], ln["id_venta"], ln["sku_mod"]))
+                                (ln["precio"], ln["id_venta"], ln.get("sku_registro") or ln["sku_mod"]))
                     ok += cur.rowcount
                 except mysql.connector.Error:
                     errores += 1
@@ -556,7 +629,7 @@ def procesar_cancelacion(order_id: str, motivo: str = "webhook", cambios_oficina
     Solo toca filas con inventario_descontado=1, así que es idempotente ante
     reintentos del webhook. Devuelve piezas regresadas.
     """
-    from servicios import mov_reg, ubicacion_oficina
+    from servicios import mov_reg, ubicacion_oficina, ventas_sin_descontar_db as vsd
     oid = str(order_id)
     conn = get_db_connection()
     cur = conn.cursor(dictionary=True)
@@ -565,6 +638,10 @@ def procesar_cancelacion(order_id: str, motivo: str = "webhook", cambios_oficina
                     "AND plataforma = 'MERCADOLIBRE' AND inventario_descontado = 1", (oid,))
         filas = cur.fetchall()
         if not filas:
+            cerradas = vsd.cancelar_incidencias_pendientes(
+                cur, ORIGEN_MELI, oid, motivo=motivo)
+            if cerradas:
+                conn.commit()
             return {"order_id": oid, "regresadas": 0, "piezas": 0}
         cur.execute(
             """UPDATE productos p JOIN ventasRegistro v ON v.sku = p.sku
@@ -578,6 +655,7 @@ def procesar_cancelacion(order_id: str, motivo: str = "webhook", cambios_oficina
             cambio = ubicacion_oficina.reponer_oficina(cur, f.get("sku"), f.get("cantidad"))
             if cambios_oficina is not None:
                 cambios_oficina.append(cambio)
+        vsd.cancelar_incidencias_pendientes(cur, ORIGEN_MELI, oid, motivo=motivo)
         conn.commit()
         try:
             mov_reg.registrar_movimiento(
@@ -625,8 +703,8 @@ async def run_job(dry_run: bool | None = None, motivo: str = "manual", telegram:
                 print(f"Job MeLi: falló persistir notificaciones: {err}")
             resumen.update({"estado": "sin_ventas", "ordenes": 0})
         else:
-            costos, registro = await asyncio.to_thread(cargar_contexto)
-            base = limpiar_ordenes(paginas, costos)
+            costos, registro, equivalencias = await asyncio.to_thread(cargar_contexto)
+            base = limpiar_ordenes(paginas, costos, equivalencias)
             async with httpx.AsyncClient(timeout=30.0) as client:
                 token2 = await _meli_token(client)
                 envios = await detalle_envios(client, token2, [l["shipping_id"] for l in base if l.get("shipping_id")])
@@ -637,6 +715,17 @@ async def run_job(dry_run: bool | None = None, motivo: str = "manual", telegram:
             if not dry:
                 from servicios import ubicacion_oficina
                 await ubicacion_oficina.procesar_cambios(cambios_oficina, "job-meli", "venta MeLi")
+                if stats.get("grupos_nuevos"):
+                    aviso_sin_sku = texto_grupos_nuevos(ORIGEN_MELI, stats["grupos_nuevos"])
+                    await avisar(f"⚠️ <b>Ventas sin descontar</b>\n\n{html.escape(aviso_sin_sku)}")
+                    try:
+                        from servicios import notificaciones_service
+                        await notificaciones_service.crear_y_notificar_todos(
+                            "Ventas sin descontar",
+                            aviso_sin_sku,
+                            "warn")
+                    except Exception as err:
+                        print(f"Job MeLi: falló persistir aviso de ventas sin SKU: {err}")
             margenes = calcular_margenes(lineas, pagos)
             net_ok, net_err = (0, 0) if dry else await asyncio.to_thread(aplicar_netos, margenes)
             if net_err:
@@ -645,7 +734,7 @@ async def run_job(dry_run: bool | None = None, motivo: str = "manual", telegram:
                           "descontó; revisa la ejecución.", _alert_chat())
             for m in [x for x in margenes if x.get("alerta")]:
                 await avisar(m["mensaje_html"], _alert_chat())
-            sin_costo_ls = [l for l in lineas if l.get("sin_costo")]
+            sin_costo_ls = [l for l in lineas if l.get("sin_costo") and not l.get("sin_sku")]
             if sin_costo_ls:
                 txt = "⚠️ <b>Sin costo</b>:\n"
                 for l in sin_costo_ls:
@@ -666,14 +755,15 @@ async def run_job(dry_run: bool | None = None, motivo: str = "manual", telegram:
                     await notificaciones_service.crear_y_notificar_todos(
                         "Ventas MELI procesadas",
                         f"{stats['nuevas']} nuevas, {stats['descontadas']} descontadas, "
-                        f"{stats['sin_stock']} sin stock.",
-                        "warn" if stats["sin_stock"] else "info")
+                        f"{stats['sin_stock']} sin stock, {stats['sin_sku']} sin SKU.",
+                        "warn" if stats["sin_stock"] or stats["sin_sku"] else "info")
                 except Exception as err:
                     print(f"Job MeLi: falló persistir notificaciones: {err}")
             try:
                 mov_reg.registrar_movimiento(
                     "job-meli", f"Job MeLi {motivo}: {stats['nuevas']} nuevas, {stats['descontadas']} descontadas, "
-                    f"{stats['sin_stock']} sin stock" + (" (DRY_RUN)" if dry else ""), "Ventas")
+                    f"{stats['sin_stock']} sin stock, {stats['sin_sku']} sin SKU" +
+                    (" (DRY_RUN)" if dry else ""), "Ventas")
             except Exception as err:
                 print(f"Job MeLi: falló bitácora: {err}")
             resumen.update({"estado": "ok", "stats": {**stats, "net_ok": net_ok, "net_err": net_err},

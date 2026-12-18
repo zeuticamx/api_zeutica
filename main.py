@@ -19,7 +19,7 @@ from slowapi.errors import RateLimitExceeded
 from servicios.permisos import usuario_autenticado, asegurar_columna_token_expira, asegurar_columna_nivel, nivel_usuario, token_horas, es_gerencia
 from routers import cotizacionesBack, productos, ventas, clientes, traspaso, gastos, compras, cleanest, cuentas_pendientes,\
       abonos, estadisticas, inventario, empleados, notificaciones, cuentas_pagar, consulta_registros, pendientes, proveedores, genera_cotizacion, sofi_conversaciones, embarques, sofi_notificaciones, whatsapp_plantillas, skydropx
-from routers import crm, comisiones, prospectos, jobs, meli_webhook, meli_promos, anaqueles, reorden, landed_cost, mercado_ads, competencia, meli_stock_config, usuarios, app_movil, ordenes_venta
+from routers import crm, comisiones, prospectos, jobs, meli_webhook, meli_promos, anaqueles, reorden, landed_cost, mercado_ads, competencia, meli_stock_config, usuarios, app_movil, ordenes_venta, ventas_sin_descontar
 import mysql.connector
 from servicios import skydropx_envios
 from servicios import ordenes_venta_db
@@ -234,6 +234,20 @@ async def lifespan(app: FastAPI):
             print(f"📦 Migración ventasRegistro: {rep}")
     except Exception as e:
         print(f"❌ No se pudo migrar ventasRegistro: {e}")
+
+    # Bandeja de ventas marketplace cuyo SKU no existe en el catálogo.
+    # El barrido histórico se ejecuta después del esquema de ventas y solo una vez;
+    # si la BD no está disponible, el siguiente arranque vuelve a intentarlo.
+    try:
+        from servicios import ventas_sin_descontar_db
+        ventas_sin_descontar_db.asegurar_tablas_ventas_sin_descontar()
+        if os.getenv("VENTAS_SIN_DESCONTAR_BARRIDO_ENABLED", "1") != "0":
+            rep = await asyncio.to_thread(
+                ventas_sin_descontar_db.ejecutar_barrido_historico_si_falta)
+            if rep.get("insertadas"):
+                print(f"📦 Barrido histórico de ventas sin SKU: {rep['insertadas']} incidencias.")
+    except Exception as e:
+        print(f"❌ No se pudo preparar la bandeja de ventas sin SKU: {e}")
 
     # Scheduler del job de Amazon (mismo proceso; Easypanel no necesita otro contenedor).
     # AMAZON_JOB_ENABLED=0 lo apaga (útil en local). Requiere `apscheduler` en requirements.
@@ -522,6 +536,7 @@ app.include_router(landed_cost.router, dependencies=[Depends(obtener_usuario_act
 # Descarga del APK (URL prefirmada de S3): cualquier sesión.
 app.include_router(app_movil.router, dependencies=[Depends(obtener_usuario_actual)])
 app.include_router(ordenes_venta.router, dependencies=[Depends(obtener_usuario_actual)])
+app.include_router(ventas_sin_descontar.router, dependencies=[Depends(obtener_usuario_actual)])
 
 # Sin obtener_usuario_actual a proposito: el WebSocket valida el token por query
 # param y el POST de escalacion valida X-API-Key (n8n no tiene sesion de usuario).

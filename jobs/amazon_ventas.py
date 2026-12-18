@@ -22,6 +22,9 @@ import mysql.connector
 from dotenv import load_dotenv
 
 from servicios.sku_logica import SUFIJO_AMAZON, codigo_venta
+from servicios.ventas_sin_descontar_logica import (
+    ORIGEN_AMAZON, clave_equivalencia, multiplicador_desde_codigo, texto_grupos_nuevos,
+)
 
 load_dotenv()
 
@@ -146,9 +149,12 @@ def _resolver_paquete(raw: str, costos: dict) -> tuple:
 
 
 def agrupar_lineas(lineas: list, costos: dict, existentes: set, registro: dict,
-                   ordenes_existentes: set) -> list:
+                   ordenes_existentes: set, equivalencias: dict | None = None,
+                   skus_aprobados: dict | None = None) -> list:
     """Agrupa por (orden, sku, estado) y marca es_nueva/a_regresar. Puerto de `Datos1`."""
     agrupadas: dict = {}
+    equivalencias = equivalencias or {}
+    skus_aprobados = skus_aprobados or {}
     for l in lineas:
         if not l.get("id_venta"):
             continue
@@ -156,6 +162,32 @@ def agrupar_lineas(lineas: list, costos: dict, existentes: set, registro: dict,
         estado_base = "por_surtir" if _es_por_surtir(l) else l.get("estado")
         limpio = codigo_venta(raw, SUFIJO_AMAZON, costos)
         sku, mult = _resolver_paquete(limpio, costos)
+        eq = equivalencias.get(clave_equivalencia(raw))
+        aprobado = skus_aprobados.get(f"{l['id_venta']}|{raw}")
+        if aprobado and aprobado in costos:
+            sku = aprobado
+            try:
+                mult = max(1, int((eq or {}).get("multiplicador") or 1))
+            except (TypeError, ValueError):
+                mult = 1
+        elif eq and eq.get("sku") in costos:
+            sku = str(eq["sku"]).strip()
+            try:
+                mult = max(1, int(eq.get("multiplicador") or 1))
+            except (TypeError, ValueError):
+                mult = 1
+        elif sku not in costos:
+            # El patrón _N es el multiplicador habitual de paquetes. Aunque no
+            # conozcamos el SKU base, las piezas pendientes deben reflejarlo.
+            mult = multiplicador_desde_codigo(ORIGEN_AMAZON, raw)
+            match_base = re.search(r"_([0-9]+)$", limpio)
+            if match_base:
+                sku_base = limpio[:match_base.start()]
+                # Las filas históricas del job se guardaron bajo el SKU base
+                # cuando este existía antes. Reutilizar esa fila evita duplicar
+                # una venta ya registrada al desaparecer después el producto.
+                if f"{l['id_venta']}|{sku_base}" in registro:
+                    sku = sku_base
         es_multiplo = bool(re.search(r"_[0-9]+$", limpio))
         tiene_costo = sku in costos
         clave = f"{l['id_venta']}|{sku}"
@@ -180,6 +212,8 @@ def agrupar_lineas(lineas: list, costos: dict, existentes: set, registro: dict,
             "asin": l.get("asin", ""), "otros": l.get("otros", ""),
             "es_full": l.get("es_full", 1), "costo": costos.get(sku, 0),
             "sin_costo": (not tiene_costo) or costos.get(sku, 0) <= 0,
+            "sin_sku": not tiene_costo,
+            "ya_descontada": bool(descontado),
             "es_multiplo": es_multiplo,
             "estado": estado, "estado_amazon": l.get("estado_amazon", ""),
             "valida": estado in ("ok", "por_surtir"),
@@ -259,9 +293,12 @@ def build_resumen(lineas: list, ahora=None) -> list:
     if nuevas:
         por_sku: dict = {}
         for l in nuevas:
+            if l.get("sin_sku"):
+                continue
             por_sku[l["sku"]] = por_sku.get(l["sku"], 0) + piezas(l)
-        out.append("\n🧮 <b>Inventario a descontar por SKU</b> (día + atrasadas)")
-        out += [f"   • {esc(s)}: −{n} pza(s)" for s, n in sorted(por_sku.items(), key=lambda x: -x[1])]
+        if por_sku:
+            out.append("\n🧮 <b>Inventario a descontar por SKU</b> (día + atrasadas)")
+            out += [f"   • {esc(s)}: −{n} pza(s)" for s, n in sorted(por_sku.items(), key=lambda x: -x[1])]
     if regresadas:
         out.append(f"\n↩️ <b>Stock regresado por cancelación</b> — {ordenes(regresadas)} orden(es) · "
                    f"+{int(suma(regresadas, lambda l: l.get('cantidad_regresar')))} pza(s)")
@@ -285,7 +322,7 @@ def build_resumen(lineas: list, ahora=None) -> list:
                        f"×{piezas(l)} · {money(l.get('precio'))}")
     if sin_pagar_viejas:
         out.append(f"+ {ordenes(sin_pagar_viejas)} pendiente(s) de días previos, sin cambios.")
-    sin_costo_lineas = [l for l in del_dia if l.get("sin_costo")]
+    sin_costo_lineas = [l for l in del_dia if l.get("sin_costo") and not l.get("sin_sku")]
     if sin_costo_lineas:
         out.append("\n⚠️ <b>Sin costo</b>:")
         for l in sin_costo_lineas:
@@ -294,6 +331,15 @@ def build_resumen(lineas: list, ahora=None) -> list:
                 desc = desc[:37] + "..."
             out.append(f"⚠️ <code>{esc(l['id_venta'])}</code> · {esc(l.get('sku'))} · {esc(desc)} · "
                        f"×{piezas(l)} · {money(l.get('precio'))} · sin costo")
+    sin_sku_lineas = [l for l in del_dia if l.get("sin_sku")]
+    if sin_sku_lineas:
+        out.append("\n❓ <b>Sin SKU en catálogo (no se descontó inventario)</b>:")
+        for l in sin_sku_lineas:
+            desc = str(l.get("producto") or "").strip().replace("\n", " ")
+            if len(desc) > 40:
+                desc = desc[:37] + "..."
+            out.append(f"❓ <code>{esc(l['id_venta'])}</code> · {esc(l.get('codigo'))} · {esc(desc)} · "
+                       f"×{piezas(l)} · {money(l.get('precio'))}")
     if manual:
         out.append("\n🚫 <b>Revisión manual</b>:")
         for l in manual:
@@ -402,7 +448,8 @@ def get_db_connection():
                                    password=os.getenv("DB_PASSWORD"), database=os.getenv("DB_NAME"))
 
 
-def cargar_contexto() -> tuple:
+def cargar_contexto(id_ventas=None) -> tuple:
+    from servicios import ventas_sin_descontar_db as vsd
     conn = get_db_connection()
     cur = conn.cursor(dictionary=True)
     try:
@@ -419,7 +466,9 @@ def cargar_contexto() -> tuple:
             ordenes.add(str(f["id_ventas"]))
             registro[k] = {"descontado": int(f.get("inventario_descontado") or 0) == 1,
                            "cantidad": int(f.get("cantidad") or 0)}
-        return costos, existentes, registro, ordenes
+        equivalencias = vsd.cargar_equivalencias(cur, ORIGEN_AMAZON)
+        aprobados = vsd.cargar_skus_aprobados(cur, ORIGEN_AMAZON, id_ventas)
+        return costos, existentes, registro, ordenes, equivalencias, aprobados
     finally:
         cur.close()
         conn.close()
@@ -433,13 +482,18 @@ def aplicar_ventas(agrupadas: list, dry_run: bool, cambios_oficina: list | None 
     from servicios import ubicacion_oficina
     nuevas = [l for l in agrupadas if l.get("valida") and l.get("es_nueva")]
     regresar = [l for l in agrupadas if l.get("a_regresar")]
-    stats = {"nuevas": len(nuevas), "descontadas": 0, "sin_stock": 0,
+    pendientes_sin_sku = [l for l in agrupadas if l.get("valida") and l.get("sin_sku")
+                          and not l.get("ya_descontada")]
+    cancelar_sin_sku = [l for l in agrupadas if l.get("estado") == "cancelada"
+                        and l.get("sin_sku") and l.get("codigo") is not None]
+    stats = {"nuevas": len(nuevas), "descontadas": 0, "sin_stock": 0, "sin_sku": len(pendientes_sin_sku),
              "regresadas": 0, "potenciales": 0, "dry_run": dry_run}
-    if dry_run or (not nuevas and not regresar):
+    if dry_run or (not nuevas and not regresar and not pendientes_sin_sku and not cancelar_sin_sku):
         return stats
     conn = get_db_connection()
     cur = conn.cursor()
     try:
+        incidencias = []
         for l in nuevas:
             cur.execute(
                 """INSERT INTO ventasRegistro
@@ -449,6 +503,9 @@ def aplicar_ventas(agrupadas: list, dry_run: bool, cambios_oficina: list | None 
                    ON DUPLICATE KEY UPDATE precio = VALUES(precio)""",
                 (l["id_venta"], l.get("producto", ""), l["sku"], l["cantidad_final"], l.get("precio", 0),
                  l.get("fecha"), l.get("asin", ""), l.get("otros", ""), l.get("costo", 0), l.get("es_full", 1)))
+            # Los SKU no resueltos no se descuentan: se guardan como incidencias.
+            if l.get("sin_sku"):
+                continue
             # Descuento con guard: si no hay stock no deja negativo, queda pendiente al próximo run.
             cur.execute(
                 """UPDATE productos p JOIN ventasRegistro v ON v.sku = p.sku
@@ -465,6 +522,17 @@ def aplicar_ventas(agrupadas: list, dry_run: bool, cambios_oficina: list | None 
                 stats["descontadas"] += 1
                 if cambios_oficina is not None:
                     cambios_oficina.append(ubicacion_oficina.descontar_oficina(cur, l["sku"], l["cantidad_final"]))
+        # Incluye reintentos ya registrados: el INSERT IGNORE de incidencias hace
+        # idempotente cada ventana de 72 h, incluso si la venta no es nueva.
+        for l in pendientes_sin_sku:
+            if not l.get("codigo") or not l.get("id_venta"):
+                continue
+            incidencias.append({
+                "id_venta": l["id_venta"], "codigo_origen": l.get("codigo"),
+                "sku_venta": l.get("sku"), "producto": l.get("producto"),
+                "unidades": l.get("cantidad"), "multiplicador": l.get("multiplicador"),
+                "piezas": l.get("cantidad_final"), "fecha_venta": l.get("fecha"),
+            })
         for l in regresar:
             cur.execute(
                 """UPDATE productos p JOIN ventasRegistro v ON v.sku = p.sku
@@ -478,6 +546,14 @@ def aplicar_ventas(agrupadas: list, dry_run: bool, cambios_oficina: list | None 
                 cambio = ubicacion_oficina.reponer_oficina(cur, l["sku"], l.get("cantidad_regresar"))
                 if cambios_oficina is not None:
                     cambios_oficina.append(cambio)
+        from servicios import ventas_sin_descontar_db as vsd
+        registro_incidencias = vsd.registrar_incidencias(cur, ORIGEN_AMAZON, incidencias) \
+            if incidencias else {"insertadas": 0, "grupos_nuevos": []}
+        cerradas = 0
+        for l in cancelar_sin_sku:
+            cerradas += vsd.cancelar_incidencias_pendientes(
+                cur, ORIGEN_AMAZON, l.get("id_venta"), motivo="Amazon canceló la partida",
+                codigos=[l.get("codigo")])
         # Clientes potenciales (umbral n8n: múltiplos >=2, resto >=5).
         for l in [x for x in agrupadas if x.get("valida") and x.get("es_nueva")
                   and ((x.get("es_multiplo") and x.get("cantidad", 0) >= 2)
@@ -496,6 +572,9 @@ def aplicar_ventas(agrupadas: list, dry_run: bool, cambios_oficina: list | None 
     finally:
         cur.close()
         conn.close()
+    stats["incidencias_nuevas"] = registro_incidencias["insertadas"]
+    stats["grupos_nuevos"] = registro_incidencias["grupos_nuevos"]
+    stats["incidencias_canceladas"] = cerradas
     return stats
 
 
@@ -529,13 +608,24 @@ async def run_job(dry_run: bool | None = None, motivo: str = "manual", telegram:
                 token2 = await _token()
                 raw = await descargar_bytes(client, token2, rep["reportDocumentId"])
             lineas = parse_report_bytes(raw)
-            costos, existentes, registro, ordenes = cargar_contexto()
-            agrupadas = agrupar_lineas(lineas, costos, existentes, registro, ordenes)
+            ids_ventas = sorted({str(l.get("id_venta")) for l in lineas if l.get("id_venta")})
+            costos, existentes, registro, ordenes, equivalencias, aprobados = cargar_contexto(ids_ventas)
+            agrupadas = agrupar_lineas(
+                lineas, costos, existentes, registro, ordenes, equivalencias, aprobados)
             cambios_oficina: list = []
             stats = aplicar_ventas(agrupadas, dry, cambios_oficina)
             if not dry:
                 from servicios import ubicacion_oficina
                 await ubicacion_oficina.procesar_cambios(cambios_oficina, "job-amazon", "venta Amazon")
+                if stats.get("grupos_nuevos"):
+                    aviso_sin_sku = texto_grupos_nuevos(ORIGEN_AMAZON, stats["grupos_nuevos"])
+                    await avisar(f"⚠️ <b>Ventas sin descontar</b>\n\n{html.escape(aviso_sin_sku)}")
+                    try:
+                        from servicios import notificaciones_service
+                        await notificaciones_service.crear_y_notificar_todos(
+                            "Ventas sin descontar", aviso_sin_sku, "warn")
+                    except Exception as err:
+                        print(f"Job Amazon: falló persistir aviso de ventas sin SKU: {err}")
             for chunk in build_resumen(agrupadas):
                 await avisar(chunk)
             # Sin DRY_RUN el aviso refleja cambios reales; en simulación no se notifica.
@@ -545,15 +635,17 @@ async def run_job(dry_run: bool | None = None, motivo: str = "manual", telegram:
                     await notificaciones_service.crear_y_notificar_todos(
                         "Ventas Amazon procesadas",
                         f"{stats['nuevas']} nuevas, {stats['descontadas']} descontadas, "
-                        f"{stats['sin_stock']} sin stock, {stats['regresadas']} regresadas.",
-                        "warn" if stats["sin_stock"] else "info")
+                        f"{stats['sin_stock']} sin stock, {stats['sin_sku']} sin SKU, "
+                        f"{stats['regresadas']} regresadas.",
+                        "warn" if stats["sin_stock"] or stats["sin_sku"] else "info")
                 except Exception as err:
                     print(f"Job Amazon: falló persistir notificaciones: {err}")
             try:
                 mov_reg.registrar_movimiento(
                     "job-amazon",
                     f"Job Amazon {motivo}: {stats['nuevas']} nuevas, {stats['descontadas']} descontadas, "
-                    f"{stats['sin_stock']} sin stock, {stats['regresadas']} regresadas"
+                    f"{stats['sin_stock']} sin stock, {stats['sin_sku']} sin SKU, "
+                    f"{stats['regresadas']} regresadas"
                     + (" (DRY_RUN)" if dry else ""), "Ventas")
             except Exception as err:
                 print(f"Job Amazon: falló bitácora: {err}")
