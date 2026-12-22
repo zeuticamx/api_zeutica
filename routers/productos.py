@@ -10,10 +10,13 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 import os
 from servicios import mov_reg
 from dotenv import load_dotenv
-from typing import Optional
+from typing import List, Literal, Optional
 from servicios.telegram.notificacion import send_telegram_alert
 from servicios.permisos import usuario_autenticado, requerir_gerencia, es_gerencia, puede_ver_todo
 from servicios.errores_db import detalle_error_db
+from servicios.hoja_inventario_logica import armar_hoja
+from servicios.pdf_inventario import generar_pdf_inventario
+from servicios.pendientes_tiempo_logica import ahora_mx
 
 router =APIRouter(tags=["/productos"],responses={404: {"Mensaje":"No encontrado"}})
 
@@ -938,6 +941,50 @@ async def reporte_conteo_ciclico(sku: Optional[str] = None):
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={"Content-Disposition": f"attachment; filename={nombre}"},
     )
+
+class HojaConteoSchema(BaseModel):
+    """Opciones de la hoja de inventario físico. skus = None imprime todo el inventario."""
+    skus: Optional[List[str]] = Field(default=None, min_length=1, max_length=10000)
+    agrupar: Literal["sku", "ubicacion"] = "sku"
+    ciego: bool = False
+    filtros: str = Field(default="", max_length=200)  # solo se imprime en el encabezado
+
+
+@router.post("/inventario/hoja-conteo")
+def hoja_inventario_pdf(datos: HojaConteoSchema, usuario: str = Depends(usuario_autenticado)):
+    """PDF con casillas para contar la bodega a mano. Solo lectura, sin costos ni precios."""
+    conn = get_db_connection()
+    cursor = conn.cursor(dictionary=True)
+
+    try:
+        cursor.execute("SELECT sku, nombre, stock_bodega, eliminado FROM productos")
+        catalogo = cursor.fetchall()
+        cursor.execute("SELECT sku, warehouse_id, cama, cantidad FROM stock_ubicacion")
+        tarjetas = cursor.fetchall()
+
+    except mysql.connector.Error as err:
+        raise HTTPException(status_code=500, detail=detalle_error_db(err, "Error de base de datos"))
+
+    finally:
+        cursor.close()
+        conn.close()
+
+    bloques = armar_hoja(catalogo, tarjetas, multiplo_ubicacion, datos.skus, datos.agrupar)
+    if not bloques:
+        raise HTTPException(status_code=404, detail="No hay productos para imprimir")
+
+    ahora = ahora_mx()
+    contenido = generar_pdf_inventario(
+        bloques, fecha=ahora.strftime("%d/%m/%Y %H:%M"), usuario=usuario,
+        agrupar=datos.agrupar, ciego=datos.ciego, filtros=datos.filtros.strip(),
+    )
+    nombre = f"inventario-fisico-{ahora.strftime('%Y%m%d-%H%M')}.pdf"
+    return StreamingResponse(
+        io.BytesIO(contenido),
+        media_type="application/pdf",
+        headers={"Content-Disposition": f"attachment; filename={nombre}"},
+    )
+
 
 class DevolucionSchema(BaseModel):
     """Modelo para registrar una devolución de producto"""
