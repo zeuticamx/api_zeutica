@@ -72,6 +72,7 @@ class FakeCursor:
         self.db = db
         self._resultado = []
         self.rowcount = 0
+        self.lastrowid = 0
 
     def execute(self, query, params=None):
         q = " ".join(query.split())

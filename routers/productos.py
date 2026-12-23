@@ -688,15 +688,15 @@ async def traspasar_entre_ubicaciones(datos: TraspasoUbicacionSchema, usuario: s
             conn.rollback()
             raise HTTPException(status_code=422, detail=f"Stock insuficiente en origen: disponible {stock_origen}, solicitado {datos.cantidad}")
         stock_destino = destino["cantidad"] if destino["cantidad"] is not None else 0
-        # Regla Oficina (conserva piezas): llegar a Oficina desempaqueta (×mult),
-        # salir de Oficina empaqueta (÷mult, solo múltiplos exactos).
+        # Regla de piezas sueltas (Oficina, Piso FULL/FBA), conserva piezas: llegar desempaqueta
+        # (×mult), salir empaqueta (÷mult, solo múltiplos exactos); entre sueltas es directo.
         mult = multiplo_bulto(datos.sku)
-        origen_es_oficina = es_oficina(origen["warehouse_id"])
-        destino_es_oficina = es_oficina(destino["warehouse_id"])
-        if destino_es_oficina and not origen_es_oficina:
+        origen_suelto = es_suelta(origen["warehouse_id"])
+        destino_suelto = es_suelta(destino["warehouse_id"])
+        if destino_suelto and not origen_suelto:
             modo, suma_destino = "desempaquetar", datos.cantidad * mult
             nota_auto = f"Desempaquetado {datos.cantidad}×{mult}={suma_destino}"
-        elif origen_es_oficina and not destino_es_oficina:
+        elif origen_suelto and not destino_suelto:
             if datos.cantidad % mult != 0:
                 conn.rollback()
                 raise HTTPException(status_code=422, detail=f"Para empaquetar, la cantidad debe ser múltiplo de {mult}")
@@ -832,19 +832,26 @@ MULTIPLOS_UBICACIONES_POR_SKU = {
 
 
 def multiplo_ubicacion(sku, warehouse_id) -> int:
-    """Mismo criterio que obtenerMultiplo() del panel: Oficina siempre x1."""
-    if es_oficina(warehouse_id):
+    """Mismo criterio que obtenerMultiplo() del panel: Oficina y Piso FULL/FBA siempre x1."""
+    if es_suelta(warehouse_id):
         return 1
     return MULTIPLOS_UBICACIONES_POR_SKU.get(str(sku or "").strip().upper(), MULTIPLO_UBICACIONES_DEFAULT)
 
 
 def multiplo_bulto(sku) -> int:
-    """Múltiplo del SKU sin la regla de Oficina (para empaquetar/desempaquetar)."""
+    """Múltiplo del SKU sin la regla de Oficina/Piso (para empaquetar/desempaquetar)."""
     return MULTIPLOS_UBICACIONES_POR_SKU.get(str(sku or "").strip().upper(), MULTIPLO_UBICACIONES_DEFAULT)
 
 
 # Reconocimiento tolerante (Oficina, 0ficina, OFICINA…): ver servicios/oficina_logica.py.
 from servicios.oficina_logica import es_oficina  # noqa: E402
+from servicios.piso_logica import tipo_piso  # noqa: E402
+from servicios.ubicacion_oficina import mover_oficina  # noqa: E402
+
+
+def es_suelta(warehouse_id) -> bool:
+    """Celdas que cuentan piezas sueltas (no cajas): Oficina y Piso FULL/FBA."""
+    return es_oficina(warehouse_id) or tipo_piso(warehouse_id) is not None
 
 
 @router.get("/ubicaciones/reporte-conteo")
@@ -1022,6 +1029,7 @@ async def registrar_devolucion(sku: str, datos: DevolucionSchema):
     """
     Devolución en una sola transacción: INSERT + (si reingreso) UPDATE relativo.
     Un solo commit para no dejar devolución sin stock o viceversa.
+    Con reingreso las piezas regresan también a la tarjeta «Oficina» del SKU (se crea si falta).
     """
     conn = get_db_connection()
     cursor = conn.cursor(dictionary=True)
@@ -1041,13 +1049,15 @@ async def registrar_devolucion(sku: str, datos: DevolucionSchema):
             if cursor.rowcount == 0:
                 conn.rollback()
                 raise HTTPException(status_code=404, detail=f"SKU '{sku}' no existe, no se puede reingresar")
+            oficina = mover_oficina(cursor, sku, datos.cantidad)
         else:
             stock_anterior = None
+            oficina = None
 
         conn.commit()
 
         if datos.reingreso:
-            mov_reg.registrar_movimiento(datos.usuario, f"Registró devolución con reingreso SKU '{sku}' cantidad {datos.cantidad} (stock_bodega {stock_anterior}->{stock_anterior + datos.cantidad})", "Productos")
+            mov_reg.registrar_movimiento(datos.usuario, f"Registró devolución con reingreso SKU '{sku}' cantidad {datos.cantidad} (stock_bodega {stock_anterior}->{stock_anterior + datos.cantidad}; Oficina {oficina['anterior']}->{oficina['nuevo']}{', tarjeta creada' if oficina['creada'] else ''})", "Productos")
         else:
             mov_reg.registrar_movimiento(datos.usuario, f"Registró devolución sin reingreso SKU '{sku}' cantidad {datos.cantidad}", "Productos")
 
@@ -1068,7 +1078,8 @@ async def registrar_devolucion(sku: str, datos: DevolucionSchema):
             "sku": sku,
             "producto": datos.producto,
             "plataforma": datos.plataforma,
-            "reingreso": datos.reingreso
+            "reingreso": datos.reingreso,
+            "oficina": oficina
         }
 
     except mysql.connector.Error as err:

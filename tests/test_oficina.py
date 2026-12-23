@@ -12,12 +12,13 @@ from servicios import ubicacion_oficina as uo
 
 # ---------- lógica pura ----------
 
-@pytest.mark.parametrize("w", ["Oficina", "0ficina", "OFICINA", " oficina ", "Ofícina", "Of1cina", "ofi-cina", "OFIC1NA"])
+@pytest.mark.parametrize("w", ["Oficina", "0ficina", "OFICINA", " oficina ", "Ofícina", "Of1cina", "ofi-cina", "OFIC1NA",
+                               "ofcina", "ofisina", "oficna", "OFIZINA", "officina", "0fsina"])
 def test_es_oficina_reconoce_variantes(w):
     assert ol.es_oficina(w)
 
 
-@pytest.mark.parametrize("w", ["A1-03", "Oficina 2", "Ofic", "", None, "Bodega"])
+@pytest.mark.parametrize("w", ["A1-03", "Oficina 2", "Ofic", "Oficio", "Oficin", "Ficina", "", None, "Bodega"])
 def test_es_oficina_rechaza_otras(w):
     assert not ol.es_oficina(w)
 

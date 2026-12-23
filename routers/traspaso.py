@@ -9,6 +9,8 @@ from servicios.errores_db import detalle_error_db
 from servicios.permisos import usuario_autenticado
 from servicios.pendientes_tiempo_logica import ahora_mx
 from servicios import traspaso_reversion_logica as rev
+from servicios import ubicacion_piso
+from servicios.piso_logica import NOMBRES_PISO, PISO_POR_ALMACEN, mensaje_sin_piso
 
 router =APIRouter(tags=["/traspasos"],responses={404: {"Mensaje":"No encontrado"}})
 load_dotenv()
@@ -56,11 +58,12 @@ SQL_TABLA_REVERSIONES = """
 
 
 def crear_tabla_reversiones():
-    """Crea traspasos_reversiones si falta (se llama en el lifespan)."""
+    """Crea traspasos_reversiones y traspasos_piso si faltan (se llama en el lifespan)."""
     conn = get_db_connection()
     cursor = conn.cursor()
     try:
         cursor.execute(SQL_TABLA_REVERSIONES)
+        cursor.execute(ubicacion_piso.SQL_TABLA_TRASPASOS_PISO)
         conn.commit()
     finally:
         cursor.close()
@@ -94,14 +97,18 @@ def _insert_stock_actual(cursor, sku: str, cantidad: int, usuario: str, almacen:
             "INSERT INTO stock_actual (sku, cantidad, usuario) VALUES (%s, %s, %s)",
             (sku, cantidad, usuario)
         )
+    return cursor.lastrowid
 
 async def _baja_bodega(lote: LoteTraspaso, almacen: str, titulo_bitacora: str, titulo_aviso: str):
-    """Resta stock_bodega (sin destino) y deja el movimiento en stock_actual con `almacen`.
+    """Resta stock_bodega (sin destino) y la tarjeta Piso FULL/FBA, y deja el movimiento en
+    stock_actual con `almacen`. Si la tarjeta no alcanza, no se registra nada del lote (400).
 
     La usan Mercado Libre FULL (`almacen='BAJA'`) y Amazon FBA (`almacen='FBA'`): ambos son una
     baja de producto y no tocan stock_fba ni stock_clean.
     """
     _validar_lote(lote)
+    tipo = PISO_POR_ALMACEN[almacen]
+    piso = NOMBRES_PISO[tipo]
     # Orden fijo para evitar deadlocks entre lotes que comparten SKUs.
     items = sorted(lote.movimientos, key=lambda i: i.sku)
     connection = get_db_connection()
@@ -128,6 +135,12 @@ async def _baja_bodega(lote: LoteTraspaso, almacen: str, titulo_bitacora: str, t
                     detail=f"Error en SKU {item.sku}: Stock insuficiente. Disponible: {disponible}."
                 )
 
+            # La tarjeta de piso debe cubrir todo el traspaso (en piezas).
+            plan = ubicacion_piso.planear(cursor, item.sku, tipo, item.stock_bodega)
+            if not plan["cortes"]:
+                connection.rollback()
+                raise HTTPException(status_code=400, detail=mensaje_sin_piso(item.sku, tipo, plan, item.stock_bodega))
+
             # B. Baja: resta de bodega con guard ante carreras.
             sql_update = """
                 UPDATE productos
@@ -143,14 +156,15 @@ async def _baja_bodega(lote: LoteTraspaso, almacen: str, titulo_bitacora: str, t
                 )
 
             # C. Historial con anterior/nuevo para conciliar diferencias.
-            _insert_stock_actual(cursor, item.sku, -item.stock_bodega, lote.usuario, almacen)
+            movimiento_id = _insert_stock_actual(cursor, item.sku, -item.stock_bodega, lote.usuario, almacen)
+            ubicacion_piso.aplicar(cursor, item.sku, plan, movimiento_id)
 
         # D. Si TODO salió bien, guardamos cambios en MySQL
         connection.commit()
 
         detalle = ", ".join(f"{s.sku} x{s.stock_bodega}" for s in lote.movimientos)
         try:
-            mov_reg.registrar_movimiento(lote.usuario, f"{titulo_bitacora}: {detalle} (almacen {almacen})", "Traspasos")
+            mov_reg.registrar_movimiento(lote.usuario, f"{titulo_bitacora}: {detalle} (almacen {almacen}), descontado de {piso}", "Traspasos")
         except mysql.connector.Error as err:
             print(f"Baja registrada, pero falló la bitácora: {err}")
 
@@ -159,6 +173,7 @@ async def _baja_bodega(lote: LoteTraspaso, almacen: str, titulo_bitacora: str, t
             f"🔄 <b>{titulo_aviso}</b>\n\n"
             f"• <b>Usuario:</b> {html.escape(lote.usuario)}\n"
             f"• <b>Almacén:</b> {almacen}\n"
+            f"• <b>Descontado de:</b> {piso}\n"
             f"• <b>Movimientos:</b> \n{chr(10).join(f'• SKU: {s.sku}, Cantidad: {s.stock_bodega}' for s in lote.movimientos)}\n"
         )
         asyncio.create_task(send_telegram_alert(message))
@@ -410,6 +425,7 @@ async def revertir_traspaso(traspaso_id: int, datos: RevertirModel | None = None
                 raise HTTPException(status_code=409, detail="Este traspaso ya fue revertido")
             raise
         _insert_stock_actual(cursor, mov["sku"], plan["cantidad_rev"], usuario, plan["almacen_rev"])
+        regresados = ubicacion_piso.reponer(cursor, traspaso_id)
         conn.commit()
 
         destino = {"CLEAN": "Clean", "FBA": "Amazon FBA (baja)"}.get(plan["tipo"], "FULL (baja)")
@@ -417,7 +433,9 @@ async def revertir_traspaso(traspaso_id: int, datos: RevertirModel | None = None
             mov_reg.registrar_movimiento(
                 usuario,
                 f"Revirtió traspaso #{traspaso_id} a {destino}: {mov['sku']} x{plan['piezas']} "
-                f"(hecho por {mov['usuario'] or 'desconocido'})" + (f". Motivo: {motivo}" if motivo else ""),
+                f"(hecho por {mov['usuario'] or 'desconocido'})"
+                + "".join(f"; regresó {r['piezas']} a {r['warehouse_id']}" for r in regresados)
+                + (f". Motivo: {motivo}" if motivo else ""),
                 "Traspasos")
         except Exception as err:
             print(f"Traspaso revertido, pero falló la bitácora: {err}")

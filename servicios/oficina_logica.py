@@ -9,6 +9,9 @@ NOMBRE_OFICINA = "Oficina"  # nombre con el que se crea la tarjeta cuando falta
 
 # Confusiones típicas de captura: cero por «o», uno/ele por «i», cuatro por «a».
 _CONFUSIONES = str.maketrans({"0": "o", "1": "i", "l": "i", "4": "a"})
+# Sobre el texto normalizado: tolera una «i» faltante (ofcina, oficna), «s»/«z» por «c»
+# (ofisina, ofizina) y letras repetidas (officina). ESPEJO de esOficina() en el panel.
+_PATRON_OFICINA = re.compile(r"^o+f+i*[csz]+i*n+a+$")
 MAX_SKUS_EN_AVISO = 15
 
 
@@ -21,8 +24,8 @@ def normalizar_celda(warehouse_id) -> str:
 
 
 def es_oficina(warehouse_id) -> bool:
-    """True para Oficina y sus variantes (0ficina, OFICINA, ' oficina ', Ofícina, Of1cina…)."""
-    return normalizar_celda(warehouse_id) == "oficina"
+    """True para Oficina y sus variantes (0ficina, ' oficina ', Of1cina, ofcina, ofisina…)."""
+    return _PATRON_OFICINA.match(normalizar_celda(warehouse_id)) is not None
 
 
 def elegir_tarjeta_oficina(tarjetas):

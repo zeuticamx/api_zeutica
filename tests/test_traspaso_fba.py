@@ -14,6 +14,7 @@ class FakeCursor:
         self.db = db
         self._resultado = []
         self.rowcount = 0
+        self.lastrowid = 0
 
     def execute(self, query, params=None):
         q = " ".join(query.split())
@@ -33,9 +34,19 @@ class FakeCursor:
         elif q.startswith("INSERT INTO stock_actual (sku, cantidad, usuario, almacen)"):
             sku, cantidad, usuario, almacen = params
             db.pendientes.append({"sku": sku, "cantidad": cantidad, "almacen": almacen, "usuario": usuario})
+            self.lastrowid = len(db.movimientos) + len(db.pendientes)
+        elif q.startswith("SELECT id, warehouse_id, cantidad FROM stock_ubicacion WHERE sku"):
+            self._resultado = [dict(t) for t in db.tarjetas if t["sku"] == params[0]]
+        elif q.startswith("UPDATE stock_ubicacion SET cantidad"):
+            next(t for t in db.tarjetas if t["id"] == params[1])["cantidad"] = params[0]
+        elif q.startswith("INSERT INTO traspasos_piso"):
+            db.rastro.append(params)
 
     def fetchone(self):
         return self._resultado[0] if self._resultado else None
+
+    def fetchall(self):
+        return list(self._resultado)
 
     def close(self):
         pass
@@ -48,6 +59,14 @@ class FakeDB:
             "B": {"stock_bodega": 5, "stock_fba": 0, "stock_clean": 0, "eliminado": 0},
         }
         self.inicial = copy.deepcopy(self.productos)
+        self.tarjetas = [
+            {"id": 1, "sku": "A", "warehouse_id": "Piso FULL", "cantidad": 100},
+            {"id": 2, "sku": "A", "warehouse_id": "PISOfba", "cantidad": 100},
+            {"id": 3, "sku": "B", "warehouse_id": "pisofull", "cantidad": 100},
+            {"id": 4, "sku": "B", "warehouse_id": "piso fba", "cantidad": 100},
+        ]
+        self.tarjetas_inicial = copy.deepcopy(self.tarjetas)
+        self.rastro = []
         self.movimientos = []
         self.pendientes = []
         self.ejecutados = []
@@ -62,10 +81,12 @@ class FakeDB:
         self.movimientos.extend(self.pendientes)
         self.pendientes = []
         self.inicial = copy.deepcopy(self.productos)
+        self.tarjetas_inicial = copy.deepcopy(self.tarjetas)
 
     def rollback(self):
         self.rollbacks += 1
         self.productos = copy.deepcopy(self.inicial)
+        self.tarjetas = copy.deepcopy(self.tarjetas_inicial)
         self.pendientes = []
 
     def close(self):
@@ -150,3 +171,35 @@ def test_fba_varios_skus_ok(client, db):
     assert db.productos["A"]["stock_bodega"] == 6 and db.productos["B"]["stock_bodega"] == 3
     assert [m["sku"] for m in db.movimientos] == ["A", "B"]
     assert all(m["almacen"] == "FBA" and m["cantidad"] < 0 for m in db.movimientos)
+
+
+# ---------- Tarjetas Piso FULL / Piso FBA ----------
+
+def cantidades(db, sku):
+    return [t["cantidad"] for t in db.tarjetas if t["sku"] == sku]
+
+
+def test_cada_destino_descuenta_solo_su_tarjeta(client, db):
+    assert client.post("/traspaso", json=lote(("A", 3))).status_code == 200
+    assert cantidades(db, "A") == [97, 100]
+    assert client.post("/traspaso/fba", json=lote(("A", 2))).status_code == 200
+    assert cantidades(db, "A") == [97, 98]
+    assert db.rastro == [(1, 1, "Piso FULL", "A", 3), (2, 2, "PISOfba", "A", 2)]
+
+
+def test_tarjeta_insuficiente_no_registra_nada_del_lote(client, db):
+    db.tarjetas[2]["cantidad"] = 1   # B en Piso FULL
+    db.tarjetas_inicial = copy.deepcopy(db.tarjetas)
+    r = client.post("/traspaso", json=lote(("A", 2), ("B", 5)))
+    assert r.status_code == 400
+    assert "Piso FULL» tiene 1 piezas y el traspaso es de 5 (faltan 4)" in r.json()["detail"]
+    assert db.productos["A"]["stock_bodega"] == 10 and cantidades(db, "A") == [100, 100]
+    assert db.movimientos == [] and db.commits == 0 and db.avisos == []
+
+
+def test_sin_tarjeta_de_piso_se_rechaza(client, db):
+    db.tarjetas = [t for t in db.tarjetas if t["sku"] != "A"]
+    db.tarjetas_inicial = copy.deepcopy(db.tarjetas)
+    r = client.post("/traspaso/fba", json=lote(("A", 1)))
+    assert r.status_code == 400 and "no tiene tarjeta «Piso FBA»" in r.json()["detail"]
+    assert db.productos["A"]["stock_bodega"] == 10 and db.movimientos == []
