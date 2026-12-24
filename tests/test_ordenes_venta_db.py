@@ -122,7 +122,8 @@ def test_si_la_columna_ya_existe_no_hace_alter(db):
     db.columnas["crm_interacciones"].add("cotizacion_codigo")
     db.columnas["cotizaciones"].add("seguimiento_volcado")
     db.columnas["ordenes_venta"] = {"seguimiento_envio", "seguimiento_envio_detalle", "seguimiento_envio_por",
-                                    "seguimiento_envio_fecha", "seguimiento_envio_version"}
+                                    "seguimiento_envio_fecha", "seguimiento_envio_version",
+                                    "despachado", "despachado_por", "despachado_fecha"}
     odb.asegurar_tablas_ordenes()
     assert db.sqls("ALTER TABLE") == []
 
@@ -181,6 +182,12 @@ def test_agrega_columnas_de_seguimiento_de_envio(db):
     odb.asegurar_tablas_ordenes()
     assert "seguimiento_envio" in db.columnas["ordenes_venta"]
     assert "seguimiento_envio_version" in db.columnas["ordenes_venta"]
+
+
+def test_agrega_columnas_de_despachado(db):
+    odb.asegurar_tablas_ordenes()
+    for col in ("despachado", "despachado_por", "despachado_fecha"):
+        assert col in db.columnas["ordenes_venta"]
 
 
 def test_guardar_seguimiento_sube_la_version(db):

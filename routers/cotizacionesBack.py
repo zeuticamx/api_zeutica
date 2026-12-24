@@ -10,7 +10,10 @@ from types import SimpleNamespace
 from servicios import mov_reg
 from dotenv import load_dotenv
 from typing import Optional
-from servicios.cotizacion_service import generar_nuevo_codigo, guardar_cotizacion_db, validar_cliente_id
+from servicios.cotizacion_service import (
+    generar_nuevo_codigo, guardar_cotizacion_db, validar_cliente_id,
+    columna_descuento_porcentaje_existe,
+)
 from servicios.telegram.notificacion import send_telegram_alert #notificaciones a telegram
 from servicios.errores_db import detalle_error_db
 from servicios import cotizacion_cancelacion as cancelacion
@@ -209,8 +212,15 @@ async def consulta_cotizacion():
     connection = get_db_connection()
     try:
         with connection.cursor(dictionary=True) as cursor:
-            # Agregamos c.id al SELECT para poder usarlo en Python
-            cursor.execute("""
+            # Agregamos c.id al SELECT para poder usarlo en Python.
+            # costo_envio, iva, descuento_porcentaje y comentarios alimentan el borrador que
+            # abre el botón «Duplicar» del panel (lo que se llenó antes de guardar la cotización).
+            desc_col = (
+                "c.descuento_porcentaje"
+                if columna_descuento_porcentaje_existe()
+                else "NULL AS descuento_porcentaje"
+            )
+            cursor.execute(f"""
                 SELECT
                     c.id,
                     c.codigo_cotizacion,
@@ -222,6 +232,10 @@ async def consulta_cotizacion():
                     c.fecha,
                     c.subtotal,
                     c.total,
+                    c.costo_envio,
+                    c.iva,
+                    {desc_col},
+                    c.comentarios,
                     c.firma_envio,
                     c.vendido,
                     c.seguimiento,
@@ -277,6 +291,10 @@ async def consulta_cotizacion():
                         "fecha": str(fila["fecha"]) if isinstance(fila["fecha"], (datetime.date, datetime.datetime)) else fila["fecha"],
                         "subtotal": str(fila["subtotal"]) if isinstance(fila["subtotal"], Decimal) else fila["subtotal"],
                         "total": str(fila["total"]) if isinstance(fila["total"], Decimal) else fila["total"],
+                        "costo_envio": _texto(fila.get("costo_envio")),
+                        "iva": _texto(fila.get("iva")),
+                        "descuento_porcentaje": _texto(fila.get("descuento_porcentaje")),
+                        "comentarios": fila.get("comentarios"),
                         "items": [] # Lista vacía lista para recibir sus productos
                     }
                 
@@ -407,7 +425,7 @@ async def obtener_items_cotizacion(cotizacion_id: int):
     
     try:
         with connection.cursor(dictionary=True) as cursor:
-            cursor.execute("SELECT * FROM cotizacion_items WHERE cotizacion_id = %s", (cotizacion_id,))
+            cursor.execute("SELECT * FROM cotizacion_items WHERE cotizacion_id = %s ORDER BY id", (cotizacion_id,))
             
             # ¡AQUÍ ESTÁ EL CAMBIO CLAVE! Usamos fetchall()
             items = cursor.fetchall() 

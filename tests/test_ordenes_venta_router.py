@@ -45,7 +45,7 @@ class FakeCursor:
         gs = self._guias(o)
         if filtro == "por_facturar" and not lg.por_facturar(fac["facturable"], fac["folio"], estado):
             return False
-        if filtro == "por_despachar" and not lg.por_despachar(gs, o["entregada_mostrador"], estado):
+        if filtro == "por_despachar" and not lg.por_despachar(gs, o["entregada_mostrador"], estado, o.get("despachado", 0)):
             return False
         if filtro == "en_transito" and not (estado == "activa" and lg.en_transito(gs)):
             return False
@@ -141,7 +141,8 @@ class FakeCursor:
             campo = q.split("SET ")[1].split(" =")[0]
             o = next(x for x in self.db.ordenes if x["folio"] == folio)
             c_por, c_fecha = {"factura_enviada": ("factura_enviada_por", "factura_enviada_fecha"),
-                              "entregada_mostrador": ("mostrador_por", "mostrador_fecha")}[campo]
+                              "entregada_mostrador": ("mostrador_por", "mostrador_fecha"),
+                              "despachado": ("despachado_por", "despachado_fecha")}[campo]
             o[campo], o[c_por], o[c_fecha] = valor, por, fecha
             self.rowcount = 1
         else:
@@ -183,6 +184,7 @@ class FakeDB:
         o = {"id": n, "folio": lg.formato_folio(n), "id_ventas": id_ventas or str(1000 + n), "cotizacion_codigo": cot,
              "cotizacion_viva": cot, "flete_cotizado": None, "factura_enviada": 0, "factura_enviada_por": None,
              "factura_enviada_fecha": None, "entregada_mostrador": 0, "mostrador_por": None, "mostrador_fecha": None,
+             "despachado": 0, "despachado_por": None, "despachado_fecha": None,
              "historica": 0, "creada_por": "ana", "fecha_creada": datetime(2026, 1, 1)}
         o.update(extra)
         self.ordenes.append(o)
@@ -497,14 +499,36 @@ def test_mostrador_no_exige_factura(db):
     assert cliente().get("/ordenes-venta?filtro=por_despachar").json()["total"] == 0
 
 
-@pytest.mark.parametrize("ruta", ["factura-enviada", "entregada-mostrador"])
+def test_despachado_marca_excluye_de_por_despachar_y_se_quita(db):
+    db.orden(1); db.partida("1001")
+    assert cliente().get("/ordenes-venta?filtro=por_despachar").json()["total"] == 1
+    r = cliente("ana").patch("/ordenes-venta/OV-0001/despachado", json={"valor": True})
+    assert r.status_code == 200, r.text
+    env = r.json()["envio"]
+    assert env["despachado"] is True and env["despachado_por"] == "ana"
+    assert env["despachado_fecha"].startswith("2026-05-05T12:00")
+    assert bitacora[0][0] == "ana" and "Despachado" in bitacora[0][1] and bitacora[0][2] == "Ventas"
+    assert cliente().get("/ordenes-venta?filtro=por_despachar").json()["total"] == 0
+    # idempotente
+    bitacora.clear()
+    antes = len(db.updates())
+    r2 = cliente("ana").patch("/ordenes-venta/OV-0001/despachado", json={"valor": True})
+    assert r2.status_code == 200 and len(db.updates()) == antes and bitacora == []
+    # quitar limpia quién y cuándo
+    r3 = cliente("ana").patch("/ordenes-venta/OV-0001/despachado", json={"valor": False})
+    assert r3.status_code == 200 and r3.json()["envio"]["despachado"] is False
+    assert r3.json()["envio"]["despachado_por"] is None and r3.json()["envio"]["despachado_fecha"] is None
+    assert cliente().get("/ordenes-venta?filtro=por_despachar").json()["total"] == 1
+
+
+@pytest.mark.parametrize("ruta", ["factura-enviada", "entregada-mostrador", "despachado"])
 def test_orden_cancelada_409_aunque_el_valor_ya_coincida(db, ruta):
     db.orden(1); db.partida("1001", estatus="cancelada", factura="F-1")
     r = cliente().patch(f"/ordenes-venta/OV-0001/{ruta}", json={"valor": False})
     assert r.status_code == 409 and db.updates() == []
 
 
-@pytest.mark.parametrize("ruta", ["factura-enviada", "entregada-mostrador"])
+@pytest.mark.parametrize("ruta", ["factura-enviada", "entregada-mostrador", "despachado"])
 def test_developer_403_y_404(db, ruta):
     db.orden(1); db.partida("1001", factura="F-1", facturada=1, facturable=1)
     assert cliente("dev").patch(f"/ordenes-venta/OV-0001/{ruta}", json={"valor": True}).status_code == 403

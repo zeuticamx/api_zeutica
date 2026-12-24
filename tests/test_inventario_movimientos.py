@@ -86,6 +86,31 @@ def test_movimientos_une_fuentes_y_filtra(monkeypatch):
     assert params[0] == "%A-1%" and params[-1] == 50
 
 
+def test_movimientos_filtra_por_tipo_en_el_resultado(monkeypatch):
+    base = FakeDB([], {"almacen", "usuario", "estatus"})
+    monkeypatch.setattr(inventario, "get_db_connection", lambda: base)
+    with _app() as client:
+        r = client.get("/inventario/movimientos", params={"tipo": "baja", "limite": 50})
+    assert r.status_code == 200, r.text
+    (query, params), = [(q, p) for q, p in base.cursor_obj.ejecutados if "SELECT COLUMN_NAME" not in q]
+    assert "stock_actual" in query
+    assert "ventasRegistro" not in query and "compras" not in query and "devoluciones" not in query
+    assert "WHERE m.tipo = %s" in query
+    assert params == (50, "baja", 50)
+
+
+def test_movimientos_filtra_devoluciones(monkeypatch):
+    base = FakeDB([], {"almacen", "usuario", "estatus"})
+    monkeypatch.setattr(inventario, "get_db_connection", lambda: base)
+    with _app() as client:
+        r = client.get("/inventario/movimientos", params={"tipo": "devolucion", "limite": 100})
+    assert r.status_code == 200, r.text
+    (query, params), = [(q, p) for q, p in base.cursor_obj.ejecutados if "SELECT COLUMN_NAME" not in q]
+    assert "devoluciones" in query and "ventasRegistro" not in query
+    assert "sin reingreso" in query and "WHERE m.tipo = %s" in query
+    assert params == (100, "devolucion", 100)
+
+
 def test_movimientos_tolera_esquema_viejo(monkeypatch):
     base = FakeDB([], set())
     monkeypatch.setattr(inventario, "get_db_connection", lambda: base)

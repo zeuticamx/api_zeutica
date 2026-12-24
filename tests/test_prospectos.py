@@ -214,9 +214,13 @@ def test_editar_nombre_vacio_da_422_y_sin_campos_da_422(client, db):
     assert db.consultas("UPDATE prospectos SET") == []
 
 
-def test_editar_prospecto_ajeno_da_403_y_gerencia_si_puede(client, db):
-    assert client.patch("/prospectos/2", json={"empresa": "X"}, headers=ANA).status_code == 403
-    assert client.patch("/prospectos/2", json={"empresa": "X"}, headers=GER).status_code == 200
+def test_cualquier_vendedor_edita_prospecto_ajeno_sin_cambiar_dueno(client, db):
+    r = client.patch("/prospectos/2", json={"empresa": "X"}, headers=ANA)
+    assert r.status_code == 200
+    q, _ = db.consultas("UPDATE prospectos SET")[0]
+    assert "vendedor = %s" not in q
+    assert db.movimientos[-1][0] == "ana"
+    assert client.patch("/prospectos/2", json={"empresa": "Y"}, headers=GER).status_code == 200
 
 
 def test_editar_inexistente_da_404(client, db):
@@ -258,7 +262,9 @@ def test_editar_error_de_bd_da_500_sin_filtrar_el_texto(client, db):
 
 
 def test_eliminar_prospecto_propio_y_ajeno(client, db):
+    # Eliminar sigue siendo solo del vendedor asignado o gerencia.
     assert client.delete("/prospectos/2", headers=ANA).status_code == 403
+    assert client.delete("/prospectos/2", headers=GER).status_code == 200
     r = client.delete("/prospectos/1", headers=ANA)
     assert r.status_code == 200 and r.json()["eliminado"] is True
     assert db.consultas("UPDATE prospectos SET eliminado = 1")
@@ -287,10 +293,12 @@ def test_seguimiento_de_otro_autor_da_403_pero_gerencia_si_puede(client, db):
     assert client.delete("/prospectos/1/seguimientos/10", headers=GER).status_code == 200
 
 
-def test_seguimiento_inexistente_o_de_otro_prospecto_da_404(client, db):
+def test_seguimiento_inexistente_da_404_y_borrar_en_prospecto_ajeno_respeta_autor(client, db):
     assert client.delete("/prospectos/1/seguimientos/999", headers=ANA).status_code == 404
-    # Quien no es dueño del prospecto ni siquiera llega al seguimiento.
-    assert client.delete("/prospectos/2/seguimientos/10", headers=ANA).status_code == 403
+    # En un prospecto ajeno se llega al seguimiento, pero solo lo borra su autor o gerencia.
+    assert client.delete("/prospectos/2/seguimientos/10", headers=ANA).status_code == 200  # ana es la autora
+    assert client.delete("/prospectos/1/seguimientos/11", headers=ANA).status_code == 403  # autor: gerencia
+    assert db.movimientos[-1][0] == "ana"
 
 
 def test_seguimiento_de_prospecto_convertido_da_409(client, db):
@@ -363,13 +371,55 @@ def test_editar_seguimiento_de_prospecto_sin_campos_da_422(client, db):
     assert db.consultas("UPDATE") == []
 
 
-def test_editar_seguimiento_ajeno_da_403_y_gerencia_si_puede(client, db):
-    assert client.patch("/prospectos/1/seguimientos/10", json={"notas": "x"}, headers=LUIS).status_code == 403
-    assert db.consultas("UPDATE prospectos_seguimientos SET") == []
-    assert client.patch("/prospectos/1/seguimientos/10", json={"notas": "x"}, headers=GER).status_code == 200
+def test_editar_seguimiento_ajeno_abierto_y_gerencia_si_puede(client, db):
+    r = client.patch("/prospectos/1/seguimientos/10", json={"notas": "x"}, headers=LUIS)
+    assert r.status_code == 200
+    assert db.movimientos[-1][0] == "luis"
+    assert client.patch("/prospectos/1/seguimientos/10", json={"notas": "y"}, headers=GER).status_code == 200
 
 
 def test_editar_seguimiento_inexistente_da_404_y_convertido_da_409(client, db):
     assert client.patch("/prospectos/1/seguimientos/999", json={"notas": "x"}, headers=ANA).status_code == 404
     assert client.patch("/prospectos/3/seguimientos/10", json={"notas": "x"}, headers=ANA).status_code == 409
     assert db.consultas("UPDATE prospectos_seguimientos SET") == []
+
+
+# ---------- Cartera abierta: todos ven y operan los prospectos ----------
+
+
+def test_listado_ve_todos_los_prospectos_y_solo_filtra_si_se_pide_vendedor(client, db):
+    client.get("/prospectos", headers=ANA)
+    q, p = db.consultas("SELECT p.*")[0]
+    assert "vendedor = %s" not in q and "eliminado = 0" in q and p == (200,)
+    client.get("/prospectos", params={"vendedor": "luis"}, headers=ANA)
+    q2, p2 = db.consultas("SELECT p.*")[1]
+    assert "vendedor = %s" in q2 and p2 == ("luis", 200)
+
+
+def test_ficha_de_prospecto_ajeno_es_visible_para_cualquier_sesion(client, db):
+    r = client.get("/prospectos/2", headers=ANA)
+    assert r.status_code == 200 and r.json()["prospecto"]["id"] == 2
+    assert client.get("/prospectos/999", headers=ANA).status_code == 404
+
+
+def test_cambiar_etapa_de_prospecto_ajeno_conserva_al_dueno(client, db):
+    r = client.patch("/prospectos/2/etapa", json={"etapa": "cotizacion"}, headers=ANA)
+    assert r.status_code == 200 and r.json()["etapa"] == "cotizacion"
+    q, _ = db.consultas("UPDATE prospectos SET etapa")[0]
+    assert "vendedor" not in q
+    assert db.movimientos[-1][0] == "ana"
+
+
+def test_registrar_seguimiento_en_prospecto_ajeno_queda_a_nombre_del_autor(client, db):
+    r = client.post("/prospectos/2/seguimientos", json={"tipo": "llamada", "notas": "hola"}, headers=ANA)
+    assert r.status_code == 200
+    q, p = db.consultas("INSERT INTO prospectos_seguimientos")[0]
+    assert p[0] == 2 and p[1] == "ana"
+    assert db.consultas("UPDATE prospectos SET") == []
+
+
+def test_convertir_prospecto_ajeno_conserva_al_dueno_en_crm(client, db):
+    r = client.post("/prospectos/2/convertir", headers=ANA)
+    assert r.status_code == 200
+    q, p = db.consultas("INSERT INTO crm_cartera")[0]
+    assert p == (900, "luis", "contacto_inicial")

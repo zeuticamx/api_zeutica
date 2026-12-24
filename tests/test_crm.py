@@ -257,6 +257,15 @@ def test_proxima_fecha_hoy_es_valida_y_textos_se_recortan(client, db):
     assert p[3] == datetime(2026, 10, 1, 9, 30) and p[5] == "pidió precios" and p[6] is None and p[7] == HOY
 
 
+def test_interaccion_de_dias_anteriores_conserva_la_fecha_capturada(client, db):
+    r = client.post("/crm/interacciones", json={
+        "cliente_id": 3, "tipo": "llamada", "notas": "Visita del lunes", "fecha": "2026-09-25T16:45:00",
+    }, headers=ANA)
+    assert r.status_code == 200
+    (_, p), = db.consultas("INSERT INTO crm_interacciones")
+    assert p[3] == datetime(2026, 9, 25, 16, 45)
+
+
 def test_cliente_inexistente_da_404(client, db):
     r = client.post("/crm/interacciones", json={"cliente_id": 999, "tipo": "llamada"}, headers=ANA)
     assert r.status_code == 404

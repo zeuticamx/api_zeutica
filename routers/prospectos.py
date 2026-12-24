@@ -4,7 +4,11 @@
 # Flujo de etapas: nuevo -> contactado -> cotizacion -> convertido.
 #   - contactado exige medio_contacto (whatsapp|correo|llamada).
 #   - convertido solo lo pone POST /prospectos/{id}/convertir (automático).
-# Permisos: gerencia ve todo; vendedor solo sus prospectos (vendedor = usuario).
+# Permisos: cualquier sesión ve todos los prospectos (la ficha también). Escritura abierta al
+# equipo SIN quitarle el dueño (vendedor): gerencia siempre y cualquier sesión de nivel ventas;
+# developer sigue en solo lectura sobre prospectos ajenos. Reasignar (vendedor) y eliminar el
+# prospecto quedan solo para gerencia o el vendedor asignado; eliminar un seguimiento, para su
+# autor o gerencia.
 import asyncio
 import html
 import os
@@ -17,7 +21,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field, field_validator
 
 from servicios import mov_reg, domicilio_logica
-from servicios.permisos import es_gerencia, puede_ver_todo, usuario_autenticado
+from servicios.permisos import NIVEL_DEVELOPER, es_gerencia, nivel_usuario, usuario_autenticado
 from servicios.telegram.notificacion import send_telegram_alert
 from servicios.errores_db import detalle_error_db
 
@@ -100,15 +104,37 @@ def _fila(cursor, prospecto_id: int):
     return cursor.fetchone()
 
 
-def _autorizado(cursor, prospecto_id: int, usuario: str, lectura: bool = False):
-    """lectura=True (solo la ficha, GET): developer también ve prospectos ajenos; editar sigue siendo del dueño o gerencia."""
+def _yo(usuario) -> str:
+    return str(usuario or "").strip().lower()
+
+
+def es_dueno_prospecto(usuario: str, vendedor) -> bool:
+    return _yo(usuario) == _yo(vendedor)
+
+
+def puede_operar_prospecto(usuario: str, vendedor) -> bool:
+    """Cartera abierta de prospectos: cualquier sesión de nivel ventas (y gerencia) puede editar,
+    cambiar etapa, registrar seguimiento y convertir prospectos ajenos SIN quitarle el dueño.
+    Developer sigue en solo lectura salvo sobre sus propios prospectos."""
+    if es_gerencia(usuario) or es_dueno_prospecto(usuario, vendedor):
+        return True
+    return nivel_usuario(usuario) != NIVEL_DEVELOPER
+
+
+def _autorizado(cursor, prospecto_id: int, usuario: str, lectura: bool = False, solo_dueno: bool = False):
+    """lectura=True (ficha, GET): cualquier sesión. Escritura abierta salvo developer sobre ajenos
+    (403, solo lectura). solo_dueno=True (eliminar): solo el vendedor asignado o gerencia."""
     fila = _fila(cursor, prospecto_id)
     if not fila:
         raise HTTPException(status_code=404, detail="Prospecto no encontrado")
-    if lectura and puede_ver_todo(usuario):
+    if lectura:
         return fila
-    if not es_gerencia(usuario) and str(fila.get("vendedor") or "").strip().lower() != str(usuario).strip().lower():
-        raise HTTPException(status_code=403, detail="Este prospecto pertenece a otro vendedor")
+    if solo_dueno:
+        if not (es_gerencia(usuario) or es_dueno_prospecto(usuario, fila.get("vendedor"))):
+            raise HTTPException(status_code=403, detail="Solo el vendedor asignado o gerencia puede eliminar este prospecto")
+        return fila
+    if not puede_operar_prospecto(usuario, fila.get("vendedor")):
+        raise HTTPException(status_code=403, detail="Developer solo puede consultar prospectos de otros vendedores")
     return fila
 
 
@@ -227,8 +253,8 @@ async def listar_prospectos(
     limit: int = Query(200, ge=1, le=500),
     usuario: str = Depends(usuario_autenticado),
 ):
-    """Lista prospectos. Oculta los convertidos salvo ?ver_convertidos=true.
-    Vendedor: solo los suyos. Gerencia: todos o filtra por ?vendedor=."""
+    """Lista los prospectos de todo el equipo. Oculta los convertidos salvo ?ver_convertidos=true.
+    Todas las sesiones ven todos; ?vendedor= filtra por dueño."""
     where, params = ["eliminado = 0"], []
     if not ver_convertidos:
         where.append("etapa != 'convertido'")
@@ -239,13 +265,9 @@ async def listar_prospectos(
         like = f"%{q.strip()}%"
         where.append("(nombre LIKE %s OR empresa LIKE %s OR contacto LIKE %s OR email LIKE %s OR CAST(telefono AS CHAR) LIKE %s)")
         params += [like] * 5
-    if puede_ver_todo(usuario):
-        if vendedor:
-            where.append("vendedor = %s")
-            params.append(vendedor)
-    else:
+    if vendedor:
         where.append("vendedor = %s")
-        params.append(usuario)
+        params.append(vendedor)
 
     conn = get_db_connection()
     cursor = conn.cursor(dictionary=True)
@@ -328,8 +350,8 @@ async def crear_prospecto(datos: ProspectoNuevo, usuario: str = Depends(usuario_
 
 @router.patch("/prospectos/{prospecto_id}")
 async def editar_prospecto(prospecto_id: int, datos: ProspectoEditar, usuario: str = Depends(usuario_autenticado)):
-    """Edita los datos del prospecto (dueño o gerencia). Un convertido ya es cliente: 409.
-    `vendedor` (reasignar) es solo de gerencia."""
+    """Edita los datos del prospecto (cualquier sesión salvo developer sobre ajenos; no cambia el dueño).
+    Un convertido ya es cliente: 409. `vendedor` (reasignar) es solo de gerencia."""
     campos = {k: getattr(datos, k) for k in datos.model_fields_set}
     # El panel manda uso_cfdi; la columna se llama usocfdi. Se traduce ANTES de filtrar por columnas editables.
     if "uso_cfdi" in campos:
@@ -449,7 +471,7 @@ async def registrar_seguimiento(prospecto_id: int, datos: SeguimientoNuevo, usua
 @router.patch("/prospectos/{prospecto_id}/seguimientos/{seguimiento_id}")
 async def editar_seguimiento(prospecto_id: int, seguimiento_id: int, datos: SeguimientoEditar, usuario: str = Depends(usuario_autenticado)):
     """Reprograma, edita la próxima acción/notas o cierra un seguimiento de prospecto.
-    Solo el dueño del prospecto o gerencia. No se toca uno de un prospecto ya convertido (vive en el CRM)."""
+    Cualquier sesión (developer solo lo suyo). No se toca uno de un prospecto ya convertido (vive en el CRM)."""
     campos = {k: getattr(datos, k) for k in datos.model_fields_set}
     if not campos:
         raise HTTPException(status_code=422, detail="No se envió ningún campo para actualizar")
@@ -570,10 +592,11 @@ async def convertir_a_cliente(prospecto_id: int, usuario: str = Depends(usuario_
 
 @router.delete("/prospectos/{prospecto_id}")
 async def eliminar_prospecto(prospecto_id: int, usuario: str = Depends(usuario_autenticado)):
+    """Borrado lógico. Solo el vendedor asignado o gerencia."""
     conn = get_db_connection()
     cursor = conn.cursor(dictionary=True)
     try:
-        fila = _autorizado(cursor, prospecto_id, usuario)
+        fila = _autorizado(cursor, prospecto_id, usuario, solo_dueno=True)
         if fila["etapa"] == "convertido":
             raise HTTPException(status_code=409, detail="Este prospecto ya es cliente; no se puede eliminar desde Prospectos")
         cursor.execute("UPDATE prospectos SET eliminado = 1 WHERE id = %s AND eliminado = 0", (prospecto_id,))

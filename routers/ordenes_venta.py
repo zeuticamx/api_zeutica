@@ -309,6 +309,11 @@ def entregada_mostrador(folio: str, datos: Marca, usuario: str = Depends(usuario
     return _aplicar_marca(folio, "entregada_mostrador", "Entregada en mostrador", datos.valor, usuario)
 
 
+@router.patch("/ordenes-venta/{folio}/despachado")
+def despachado(folio: str, datos: Marca, usuario: str = Depends(usuario_autenticado)):
+    return _aplicar_marca(folio, "despachado", "Despachado", datos.valor, usuario)
+
+
 # ---------- Cancelar la venta de una orden (solo gerencia) ----------
 
 class CancelacionVenta(BaseModel):

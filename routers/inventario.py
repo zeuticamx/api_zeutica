@@ -167,7 +167,8 @@ async def movimientos_inventario(
                 FROM compras WHERE 1=1""", "fecha_registro", ("compra",)),
             (f"""SELECT fecha AS fecha, 'devolucion' AS tipo, sku,
                     CASE WHEN reingreso THEN cantidad ELSE 0 END AS cantidad,
-                    NULL AS folio, {usuario_dev} AS usuario, plataforma AS detalle
+                    NULL AS folio, {usuario_dev} AS usuario,
+                    CONCAT(plataforma, CASE WHEN reingreso THEN '' ELSE ' (sin reingreso)' END) AS detalle
                 FROM devoluciones WHERE 1=1""", "fecha", ("devolucion",)),
         ]
         for sql_base, col_fecha, tipos_rama in ramas:
@@ -181,9 +182,14 @@ async def movimientos_inventario(
         if not uniones:
             return []
 
+        where_tipo = ""
+        params_tipo: list = []
+        if tipo:
+            where_tipo = " WHERE m.tipo = %s"
+            params_tipo = [tipo]
         query += " UNION ALL ".join(sql for sql, _ in uniones)
-        query += ") AS m ORDER BY fecha DESC LIMIT %s"
-        valores = [p for _, params in uniones for p in params] + [limite]
+        query += f") AS m{where_tipo} ORDER BY fecha DESC LIMIT %s"
+        valores = [p for _, params in uniones for p in params] + params_tipo + [limite]
 
         cursor.execute(query, tuple(valores))
         return cursor.fetchall()

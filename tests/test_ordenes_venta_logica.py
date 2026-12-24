@@ -205,6 +205,7 @@ def test_por_despachar():
     assert L.por_despachar([g("canceled")], False, "activa") is True  # sin envío activo
     assert L.por_despachar([g("created")], False, "activa") is False
     assert L.por_despachar([], True, "activa") is False  # mostrador
+    assert L.por_despachar([], False, "activa", True) is False  # despachado
     assert L.por_despachar([], False, "cancelada") is False
 
 

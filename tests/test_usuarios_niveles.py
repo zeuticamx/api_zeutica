@@ -111,12 +111,31 @@ def test_crm_cliente_lectura_developer_escritura_no(monkeypatch):
     assert e.value.status_code == 403
 
 
-def test_prospecto_ficha_lectura_developer_escritura_no(monkeypatch):
+def test_prospecto_lectura_abierta_developer_solo_lectura_en_ajenos(monkeypatch):
     from routers import prospectos
     monkeypatch.setenv("USUARIOS_GERENCIA", "jefe")
     monkeypatch.setattr(permisos, "nivel_usuario", lambda u: "developer")
+    monkeypatch.setattr(prospectos, "nivel_usuario", lambda u: "developer")
     monkeypatch.setattr(prospectos, "_fila", lambda c, i: {"vendedor": "ana"})
     assert prospectos._autorizado(None, 1, "dev", lectura=True)["vendedor"] == "ana"
     with pytest.raises(HTTPException) as e:
-        prospectos._autorizado(None, 1, "dev")
+        prospectos._autorizado(None, 1, "dev")              # escribir en ajeno: developer sigue en solo lectura
+    assert e.value.status_code == 403
+    with pytest.raises(HTTPException) as e:
+        prospectos._autorizado(None, 1, "dev", solo_dueno=True)
+    assert e.value.status_code == 403
+    # developer sí puede operar y eliminar sus propios prospectos
+    monkeypatch.setattr(prospectos, "_fila", lambda c, i: {"vendedor": "dev"})
+    assert prospectos._autorizado(None, 1, "dev")["vendedor"] == "dev"
+    assert prospectos._autorizado(None, 1, "dev", solo_dueno=True)["vendedor"] == "dev"
+
+
+def test_prospecto_ventas_puede_operar_ajeno(monkeypatch):
+    from routers import prospectos
+    monkeypatch.setenv("USUARIOS_GERENCIA", "jefe")
+    monkeypatch.setattr(prospectos, "nivel_usuario", lambda u: "ventas")
+    monkeypatch.setattr(prospectos, "_fila", lambda c, i: {"vendedor": "ana"})
+    assert prospectos._autorizado(None, 1, "luis")["vendedor"] == "ana"
+    with pytest.raises(HTTPException) as e:
+        prospectos._autorizado(None, 1, "luis", solo_dueno=True)   # eliminar sigue siendo del dueño o gerencia
     assert e.value.status_code == 403

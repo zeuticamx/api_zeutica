@@ -237,8 +237,8 @@ def en_transito(guias: Iterable[dict]) -> bool:
     return any(_estatus_min(g) in ESTATUS_EN_CAMINO for g in guias_activas(guias))
 
 
-def por_despachar(guias: Iterable[dict], mostrador, estado: str) -> bool:
-    return estado == "activa" and not guias_activas(guias) and not mostrador
+def por_despachar(guias: Iterable[dict], mostrador, estado: str, despachado=False) -> bool:
+    return estado == "activa" and not guias_activas(guias) and not mostrador and not despachado
 
 
 def por_facturar(facturable, folio, estado: str) -> bool:
@@ -433,6 +433,10 @@ def armar_orden(o: dict, partidas, abonos, guias, cot: Optional[dict], detalle: 
     envio = resumen_envio(guias, mostrador)
     envio["mostrador_por"] = o.get("mostrador_por") if mostrador else None
     envio["mostrador_fecha"] = _fecha_iso(o.get("mostrador_fecha")) if mostrador else None
+    despachado = bool(o.get("despachado"))
+    envio["despachado"] = despachado
+    envio["despachado_por"] = o.get("despachado_por") if despachado else None
+    envio["despachado_fecha"] = _fecha_iso(o.get("despachado_fecha")) if despachado else None
 
     codigo = o.get("cotizacion_codigo")
     if not codigo:

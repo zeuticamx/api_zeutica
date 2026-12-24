@@ -75,6 +75,10 @@ _COLUMNAS_NUEVAS = (
     ("ordenes_venta", "seguimiento_envio_por", "VARCHAR(100) NULL", None),
     ("ordenes_venta", "seguimiento_envio_fecha", "DATETIME NULL", None),
     ("ordenes_venta", "seguimiento_envio_version", "INT NOT NULL DEFAULT 1", None),
+    # Marca manual «Despachado» (mismo patrón que «Entregada en mostrador»).
+    ("ordenes_venta", "despachado", "TINYINT NOT NULL DEFAULT 0", None),
+    ("ordenes_venta", "despachado_por", "VARCHAR(100) NULL", None),
+    ("ordenes_venta", "despachado_fecha", "DATETIME NULL", None),
 )
 
 
@@ -206,7 +210,7 @@ _FILTROS_SQL = {
         f"AND NOT EXISTS (SELECT 1 {_PARTIDA} AND TRIM(COALESCE(v.factura, '')) <> ''))"
     ),
     "por_despachar": (
-        f"/*f:por_despachar*/ ({_ACTIVA} AND o.entregada_mostrador = 0 "
+        f"/*f:por_despachar*/ ({_ACTIVA} AND o.entregada_mostrador = 0 AND o.despachado = 0 "
         f"AND NOT EXISTS (SELECT 1 {_GUIA_ACTIVA}))"
     ),
     "en_transito": (
@@ -345,6 +349,7 @@ def armar_ordenes(cursor, ordenes, detalle=False) -> list:
 MARCAS = {
     "factura_enviada": ("factura_enviada", "factura_enviada_por", "factura_enviada_fecha"),
     "entregada_mostrador": ("entregada_mostrador", "mostrador_por", "mostrador_fecha"),
+    "despachado": ("despachado", "despachado_por", "despachado_fecha"),
 }
 
 
